@@ -13,7 +13,7 @@ docker compose up -d mongodb
 npm run dev
 ```
 
-For local web use, the Expo app defaults to the auth API at `http://localhost:4000`. Start the auth API and MongoDB before signup/login. For a phone or emulator, set `EXPO_PUBLIC_API_URL` in the app's local `.env` to the API URL reachable by that device (for example `http://10.0.2.2:4000` for an Android emulator). Keep the MongoDB URI and JWT secret only in `server/.env`; never put either in an `EXPO_PUBLIC_` variable or commit them.
+For local web use, the Expo app defaults to the auth API at `http://localhost:4000`. Start the auth API and MongoDB before signup/login. The API allows the local web origins on ports 8081, 8082, and 5173 by default. For a phone or emulator, set `EXPO_PUBLIC_API_URL` in the app's local `.env` to the API URL reachable by that device (for example `http://10.0.2.2:4000` for an Android emulator). Keep the MongoDB URI and JWT secret only in `server/.env`; never put either in an `EXPO_PUBLIC_` variable or commit them.
 
 For local development with Docker, start MongoDB with `cd server && docker compose up -d mongodb`, then start the API with `cd server && npm run dev`. Local development defaults to MongoDB at `127.0.0.1:27017` and the OTP simulator; the simulator displays a six-digit test code in the verification screen and does **not** email it. A random development-only JWT secret is generated on each server start. To deliver real OTPs to Gmail, copy `server/.env.example` to `server/.env`, configure a Google SMTP App Password, set `OTP_PROVIDER=email-smtp`, and keep a stable random `JWT_SECRET` there. Never use development defaults in production.
 

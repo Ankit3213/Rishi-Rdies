@@ -13,7 +13,7 @@ const envSchema = z.object({
   MONGODB_DB: z.string().min(1).default('rishirides'),
   JWT_SECRET: z.string().min(32).default(developmentJwtSecret),
   JWT_EXPIRES_IN: z.string().default('1h'),
-  CLIENT_ORIGINS: z.string().default('http://localhost:8081,http://localhost:5173')
+  CLIENT_ORIGINS: z.string().default('http://localhost:8081,http://localhost:8082,http://localhost:5173')
     .transform((value) => value.split(',').map((origin) => origin.trim()).filter(Boolean))
     .pipe(z.array(z.url()).min(1)),
   OTP_PROVIDER: z.enum(['simulator', 'twilio-verify', 'email-smtp']).default('simulator'),
