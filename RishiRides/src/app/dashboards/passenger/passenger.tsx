@@ -16,6 +16,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { vehicleForPassengerCount } from '../../../domain/ride-rules';
 import { API_BASE_URL } from '../../../api/config';
+import { requestRide } from '../../../api/rides';
 
 const bookingConfigured = Boolean(API_BASE_URL);
 
@@ -55,6 +56,8 @@ export default function PassengerDashboard() {
   const [locationTracking, setLocationTracking] = useState(false);
   const [locationMessage, setLocationMessage] = useState('');
   const [bookingMessage, setBookingMessage] = useState('');
+  const [bookingSubmitting, setBookingSubmitting] = useState(false);
+  const [bookingSucceeded, setBookingSucceeded] = useState(false);
   const locationSubscription = useRef<Location.LocationSubscription | null>(null);
   const locationRequestId = useRef(0);
 
@@ -172,7 +175,9 @@ export default function PassengerDashboard() {
     }
   };
 
-  const submitBooking = () => {
+  const submitBooking = async () => {
+    if (bookingSubmitting) return;
+    setBookingSucceeded(false);
     if (!pickup.trim()) {
       setBookingMessage('Enter or select a pickup point before requesting a ride.');
       return;
@@ -181,11 +186,35 @@ export default function PassengerDashboard() {
       setBookingMessage('Choose or enter your destination.');
       return;
     }
-    if (!bookingConfigured) {
-      setBookingMessage('Booking service unavailable. Your request has not been sent.');
-      return;
+    setBookingSubmitting(true);
+    setBookingMessage('');
+    try {
+      const token = await AsyncStorage.getItem('authToken');
+      if (!token) {
+        throw new Error('Your sign-in has expired. Please sign in again before requesting a ride.');
+      }
+      const ride = await requestRide(token, {
+        pickup: {
+          label: pickup.trim(),
+          ...(pickupCoordinates
+            ? {
+                coordinates: {
+                  latitude: pickupCoordinates.latitude,
+                  longitude: pickupCoordinates.longitude,
+                },
+              }
+            : {}),
+        },
+        destination: destination.trim(),
+        passengerCount,
+      });
+      setBookingMessage(`Ride request sent. Waiting for a driver to accept (request ${ride._id}).`);
+      setBookingSucceeded(true);
+    } catch (error) {
+      setBookingMessage(error instanceof Error ? error.message : 'The ride request could not be sent.');
+    } finally {
+      setBookingSubmitting(false);
     }
-    setBookingMessage('The configured API does not provide route estimation or ride requests yet.');
   };
 
   if (!authReady) {
@@ -335,11 +364,11 @@ export default function PassengerDashboard() {
             <Text style={styles.capacityText}>{passengerCount <= 3 ? 'UP TO 3' : '4+ PASSENGERS'}</Text>
           </View>
 
-          <Pressable accessibilityRole="button" style={styles.bookButton} onPress={submitBooking}>
-            <Text style={styles.bookButtonText}>Book Ride</Text>
+          <Pressable accessibilityRole="button" accessibilityState={{ busy: bookingSubmitting, disabled: bookingSubmitting }} style={[styles.bookButton, bookingSubmitting && styles.disabled]} onPress={submitBooking} disabled={bookingSubmitting}>
+            <Text style={styles.bookButtonText}>{bookingSubmitting ? 'Sending request…' : 'Book Ride'}</Text>
             <MaterialCommunityIcons name="arrow-right" size={20} color="#FFFFFF" />
           </Pressable>
-          {!!bookingMessage && <Text accessibilityRole="alert" style={styles.bookingError}>{bookingMessage}</Text>}
+          {!!bookingMessage && <Text accessibilityRole="alert" style={bookingSucceeded ? styles.bookingSuccess : styles.bookingError}>{bookingMessage}</Text>}
             </View>
           </View>
 
@@ -362,8 +391,8 @@ export default function PassengerDashboard() {
           <MaterialCommunityIcons name="information-outline" size={19} color={colors.green} />
           <Text style={styles.serviceNoteText}>
             {bookingConfigured
-              ? 'Route estimates and ride dispatch are not available from the configured service yet.'
-              : 'Secure booking, route estimates, and driver matching are not configured. No ride request will be sent.'}
+              ? 'Your ride request is sent to the driver queue after you book.'
+              : 'Ride requests are unavailable until the API URL is configured.'}
           </Text>
         </View>
 
@@ -495,6 +524,7 @@ const styles = StyleSheet.create({
   bookButton: { height: 48, backgroundColor: colors.green, borderRadius: 9, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 12 },
   bookButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '900' },
   bookingError: { color: '#A43D32', fontSize: 11, lineHeight: 16, marginTop: 9 },
+  bookingSuccess: { color: colors.green, fontSize: 11, lineHeight: 16, marginTop: 9 },
   heroArtwork: { width: '100%', height: 245, alignSelf: 'center', position: 'relative', overflow: 'hidden', borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
   heroArtworkMobile: { height: 225 },
   artSun: { position: 'absolute', top: 26, right: 40, width: 44, height: 44, borderRadius: 22, backgroundColor: '#FFF0BA' },

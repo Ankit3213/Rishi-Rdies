@@ -2,29 +2,43 @@
 
 This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
 
-## Passenger account API
+## Shared FastAPI and MongoDB backend
 
-The app's authentication API is in `server/` and stores accounts in MongoDB. Run it from `RishiRides/` for local development:
+The passenger and driver apps use `rishirides-backend/`, which stores accounts and rides in the same MongoDB database. Start it from the repository root:
 
 ```bash
-cd server
-npm install
-docker compose up -d mongodb
-npm run dev
+cd rishirides-backend
+source venv/bin/activate
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-For local web use, the Expo app defaults to the auth API at `http://localhost:4000`. Start the auth API and MongoDB before signup/login. The API allows the local web origins on ports 8081, 8082, and 5173 by default. For a phone or emulator, set `EXPO_PUBLIC_API_URL` in the app's local `.env` to the API URL reachable by that device (for example `http://10.0.2.2:4000` for an Android emulator). Keep the MongoDB URI and JWT secret only in `server/.env`; never put either in an `EXPO_PUBLIC_` variable or commit them.
+The Python backend reads its MongoDB connection from `MONGODB_URL` and database name from `DATABASE_NAME` in its local environment. Keep database credentials out of app variables. The passenger app defaults to `http://localhost:8000` on web and `http://10.0.2.2:8000` on an Android emulator. On a physical phone, set `EXPO_PUBLIC_API_URL` to the computer's LAN address, such as `http://192.168.0.122:8000`. The driver client adds `/api` to its configured base URL; passenger routes are also available without that prefix.
 
-For local development with Docker, start MongoDB with `cd server && docker compose up -d mongodb`, then start the API with `cd server && npm run dev`. Local development defaults to MongoDB at `127.0.0.1:27017` and the OTP simulator; the simulator displays a six-digit test code in the verification screen and does **not** email it. A random development-only JWT secret is generated on each server start. To deliver real OTPs to Gmail, copy `server/.env.example` to `server/.env`, configure a Google SMTP App Password, set `OTP_PROVIDER=email-smtp`, and keep a stable random `JWT_SECRET` there. Never use development defaults in production.
+Passenger signup and login use the FastAPI OTP endpoints. Passwords are hashed, OTP challenges expire, and verified sessions issue bearer tokens. Development can use the configured OTP simulator; production must use a real delivery provider, TLS-enabled MongoDB, and HTTPS.
 
-Signup stores the Gmail/email and mobile number with a **scrypt password hash**, never the plaintext password. Login requires the matching email, mobile number, and password, then verifies a one-time code sent to the registered Gmail address. OTP challenges are stored as keyed hashes, expire after five minutes, and are limited to five attempts. For Gmail delivery, set `OTP_PROVIDER=email-smtp` and configure `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` in `server/.env`. Use a Google App Password (with 2-Step Verification enabled); never put it in app variables or commit it. The local development simulator remains available with `OTP_PROVIDER=simulator` and displays its code in the app. Twilio Verify remains available with `OTP_PROVIDER=twilio-verify`. Production must use a real delivery provider and MongoDB TLS. Use a MongoDB user limited to the application's database, enable encryption at rest and backups in the MongoDB deployment, and use HTTPS for the public API.
+## Ride request API
 
-Passenger signup and login use the same OTP verification flow in the Expo app and standalone website. The server stores account details in MongoDB, hashes passwords with scrypt, and stores OTP challenges as keyed hashes with a five-minute expiry and a five-attempt limit. Login and signup send a verification code by email by default; configure `OTP_PROVIDER=email-smtp` and the SMTP settings in `server/.env`, or configure Twilio Verify for SMS. Local development defaults to a simulator that shows a clearly marked test code instead of sending email or SMS. Production rejects the simulator and requires a real provider and TLS-enabled MongoDB. The standalone website uses `VITE_API_BASE_URL` when the authentication API is not at `http://localhost:4000`.
+The passenger app submits a ride to `POST /rides` with its sign-in token:
+
+```json
+{
+  "pickup": {
+    "label": "Triveni Ghat",
+    "coordinates": { "latitude": 30.0869, "longitude": 78.2676 }
+  },
+  "destination": "Ram Jhula",
+  "passengerCount": 2
+}
+```
+
+Pickup coordinates are optional. The FastAPI backend validates the request, saves it in the shared `rides` collection, and returns it with status `requested`. It also assigns the vehicle type based on passenger count. The passenger can list their rides with `GET /rides/mine` or cancel a ride that is still requested/accepted with `POST /rides/:rideId/cancel`.
+
+The driver app can poll `/api/rides/available` or receive `ride_available` notifications over `/api/ws/driver-offers`, accept a ride with `POST /api/rides/:rideId/accept`, and advance it with `PATCH /api/rides/:rideId/status` using `{"ride_status":"in_progress"}` and then `{"ride_status":"completed"}`. These endpoints use the same MongoDB ride records and require a bearer token for an approved driver account. Only the assigned driver can change a ride's status.
 
 ## Get started
 
-1. Install dependencies with `npm install`.
-2. Start MongoDB and the auth API using the steps above.
+1. Install app dependencies with `npm install`.
+2. Start MongoDB and the shared FastAPI backend using the steps above.
 3. Start the app with `npx expo start --web`.
 
 In the output, you'll find options to open the app in a

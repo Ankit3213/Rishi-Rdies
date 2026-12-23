@@ -38,8 +38,9 @@ export async function loginUser(
     const body = await response.json().catch(() => null) as {
       error?: { message?: string };
       message?: string;
+      detail?: string;
     } | null;
-    throw new Error(body?.error?.message || body?.message || 'Unable to login with the supplied details.');
+    throw new Error(body?.error?.message || body?.message || body?.detail || 'Unable to login with the supplied details.');
   }
 
   return response.json() as Promise<LoginResponse>;

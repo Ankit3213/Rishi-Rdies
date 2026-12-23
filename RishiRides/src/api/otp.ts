@@ -20,8 +20,9 @@ async function errorMessage(response: Response, fallback: string): Promise<strin
   const body = await response.json().catch(() => null) as {
     error?: { message?: string };
     message?: string;
+    detail?: string;
   } | null;
-  return body?.error?.message || body?.message || fallback;
+  return body?.error?.message || body?.message || body?.detail || fallback;
 }
 
 export async function verifyOtp(

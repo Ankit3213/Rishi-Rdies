@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, EmailStr, Field
 from pwdlib import PasswordHash
 
@@ -185,6 +185,27 @@ class ResendOtpRequest(BaseModel):
     mobile: str = Field(min_length=10, max_length=15)
 
 
+class DriverLoginRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=15)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class DriverSignupOtpRequest(BaseModel):
+    phone: str = Field(min_length=10, max_length=15)
+
+
+class DriverSignupRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=100)
+    phone: str = Field(min_length=10, max_length=15)
+    password: str = Field(min_length=8, max_length=128)
+    otp: str = Field(pattern=r"^\d{6}$")
+    vehicle_type: str = Field(min_length=1, max_length=80)
+    vehicle_number: str = Field(min_length=1, max_length=40)
+    vehicle_model: str = Field(min_length=1, max_length=80)
+    vehicle_colour: str = Field(min_length=1, max_length=50)
+    driving_license_number: str = Field(min_length=1, max_length=80)
+
+
 @router.post("/register")
 async def register(data: RegisterRequest):
     if data.role != "passenger":
@@ -244,6 +265,122 @@ async def login(data: LoginRequest):
         raise HTTPException(401, "Invalid login details.")
 
     return await create_otp_session(user, role)
+
+
+@router.post("/driver/login")
+async def driver_login(data: DriverLoginRequest):
+    phone = data.phone.strip()
+    user = await users.find_one({
+        "role": "driver",
+        "$or": [{"phone": phone}, {"mobile": phone}],
+    })
+    if (
+        not user
+        or not user.get("passwordHash")
+        or not password_hash.verify(data.password, user["passwordHash"])
+        or not user.get("isActive", True)
+    ):
+        raise HTTPException(401, "Invalid driver login details.")
+
+    return {"access_token": await issue_auth_token(user)}
+
+
+@router.post("/driver/signup/otp")
+async def request_driver_signup_otp(data: DriverSignupOtpRequest):
+    if ENVIRONMENT != "development" or OTP_PROVIDER != "simulator":
+        raise HTTPException(
+            503,
+            "Driver phone verification is unavailable until an SMS provider is configured.",
+        )
+
+    phone = data.phone.strip()
+    existing = await users.find_one({"$or": [{"phone": phone}, {"mobile": phone}]})
+    if existing:
+        raise HTTPException(409, "An account already uses this phone number.")
+
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    await db.driver_signup_otps.update_one(
+        {"phone": phone},
+        {"$set": {
+            "phone": phone,
+            "otpHash": hash_otp(otp),
+            "attempts": 0,
+            "expiresAt": now() + timedelta(minutes=OTP_EXPIRE_MINUTES),
+            "createdAt": now(),
+        }},
+        upsert=True,
+    )
+    return {"detail": f"Development verification code: {otp}"}
+
+
+@router.post("/driver/signup")
+async def driver_signup(data: DriverSignupRequest):
+    phone = data.phone.strip()
+    challenge = await db.driver_signup_otps.find_one({
+        "phone": phone,
+        "expiresAt": {"$gt": now()},
+        "attempts": {"$lt": 5},
+    })
+    if not challenge:
+        raise HTTPException(400, "The driver verification code is missing or expired.")
+
+    otp_hash = hash_otp(data.otp.strip())
+    if not secrets.compare_digest(challenge["otpHash"], otp_hash):
+        await db.driver_signup_otps.update_one(
+            {"_id": challenge["_id"], "attempts": {"$lt": 5}},
+            {"$inc": {"attempts": 1}},
+        )
+        raise HTTPException(400, "The driver verification code is incorrect or expired.")
+
+    existing = await users.find_one({"$or": [{"phone": phone}, {"mobile": phone}]})
+    if existing:
+        await db.driver_signup_otps.delete_one({"_id": challenge["_id"]})
+        raise HTTPException(409, "An account already uses this phone number.")
+
+    consumed = await db.driver_signup_otps.delete_one({
+        "_id": challenge["_id"],
+        "otpHash": otp_hash,
+        "attempts": {"$lt": 5},
+        "expiresAt": {"$gt": now()},
+    })
+    if consumed.deleted_count != 1:
+        raise HTTPException(400, "The driver verification code expired or was already used.")
+
+    created_at = now()
+    user = {
+        "name": data.full_name.strip(),
+        "full_name": data.full_name.strip(),
+        "phone": phone,
+        "mobile": phone,
+        "passwordHash": password_hash.hash(data.password),
+        "role": "driver",
+        "isActive": True,
+        "is_verified": False,
+        "profile_status": "pending",
+        "availability_status": "offline",
+        "vehicle_type": data.vehicle_type.strip(),
+        "vehicle_number": data.vehicle_number.strip(),
+        "vehicle_model": data.vehicle_model.strip(),
+        "vehicle_colour": data.vehicle_colour.strip(),
+        "driving_license_number": data.driving_license_number.strip(),
+        "createdAt": created_at,
+        "updatedAt": created_at,
+    }
+    result = await users.insert_one(user)
+    return {
+        "id": str(result.inserted_id),
+        "full_name": user["full_name"],
+        "phone": phone,
+        "profile_status": "pending",
+    }
+
+
+@router.post("/logout", status_code=204)
+async def logout(authorization: str | None = Header(default=None)):
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() == "bearer" and token:
+        await db.auth_sessions.delete_one({"tokenHash": hash_value(token)})
+    return Response(status_code=204)
 
 
 @router.post("/verify-otp")

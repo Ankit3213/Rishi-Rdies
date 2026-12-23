@@ -27,8 +27,9 @@ export async function signupUser(
     const body = await response.json().catch(() => null) as {
       error?: { message?: string };
       message?: string;
+      detail?: string;
     } | null;
-    throw new Error(body?.error?.message || body?.message || 'Unable to create your passenger account.');
+    throw new Error(body?.error?.message || body?.message || body?.detail || 'Unable to create your passenger account.');
   }
 
   const result = await response.json() as Partial<LoginResponse>;
