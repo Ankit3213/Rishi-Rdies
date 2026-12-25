@@ -5,6 +5,7 @@ import * as Location from 'expo-location';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,7 +17,17 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { vehicleForPassengerCount } from '../../../domain/ride-rules';
 import { API_BASE_URL } from '../../../api/config';
-import { requestRide } from '../../../api/rides';
+import {
+  cancelRide,
+  getAssignedDriver,
+  getRide,
+  getRideLocation,
+  requestRide,
+  type AssignedDriver,
+  type PassengerRide,
+  type RideCoordinates,
+} from '../../../api/rides';
+import { connectRideUpdates } from '../../../api/realtime';
 
 const bookingConfigured = Boolean(API_BASE_URL);
 
@@ -30,6 +41,23 @@ const destinations = [
   'Gita Bhawan',
   'Shivpuri',
 ];
+
+const activeRideStatuses = new Set([
+  'accepted',
+  'driver_arriving',
+  'driver_arrived',
+  'in_progress',
+]);
+
+function coordinatesFrom(value: unknown): RideCoordinates | null {
+  if (!value || typeof value !== 'object' || !('latitude' in value) || !('longitude' in value)) {
+    return null;
+  }
+  const { latitude, longitude } = value;
+  return typeof latitude === 'number' && typeof longitude === 'number'
+    ? { latitude, longitude }
+    : null;
+}
 
 async function locationNameForCoordinates(coords: Location.LocationObjectCoords) {
   const [address] = await Location.reverseGeocodeAsync(coords);
@@ -58,6 +86,12 @@ export default function PassengerDashboard() {
   const [bookingMessage, setBookingMessage] = useState('');
   const [bookingSubmitting, setBookingSubmitting] = useState(false);
   const [bookingSucceeded, setBookingSucceeded] = useState(false);
+  const [activeRideId, setActiveRideId] = useState('');
+  const [activeRide, setActiveRide] = useState<PassengerRide | null>(null);
+  const [assignedDriver, setAssignedDriver] = useState<AssignedDriver | null>(null);
+  const [driverLocation, setDriverLocation] = useState<RideCoordinates | null>(null);
+  const [rideNotice, setRideNotice] = useState('');
+  const [rideActionBusy, setRideActionBusy] = useState(false);
   const locationSubscription = useRef<Location.LocationSubscription | null>(null);
   const locationRequestId = useRef(0);
 
@@ -93,6 +127,106 @@ export default function PassengerDashboard() {
       active = false;
     };
   }, [router]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    let active = true;
+    AsyncStorage.getItem('activeRideId')
+      .then((rideId) => {
+        if (active && rideId) setActiveRideId(rideId);
+      })
+      .catch(() => {
+        if (active) setRideNotice('Could not restore your active ride.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [authReady]);
+
+  useEffect(() => {
+    if (!activeRideId) return;
+    let active = true;
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const refreshRide = async (token: string) => {
+      const ride = await getRide(token, activeRideId);
+      if (!active) return;
+      setActiveRide(ride);
+      if (!ride.driver_id || ride.ride_status === 'cancelled') {
+        setAssignedDriver(null);
+        setDriverLocation(null);
+        return;
+      }
+
+      const driver = await getAssignedDriver(token, activeRideId);
+      if (active) setAssignedDriver(driver);
+      if (activeRideStatuses.has(ride.ride_status)) {
+        const location = await getRideLocation(token, activeRideId);
+        if (active) setDriverLocation(location.driver_location);
+      } else {
+        setDriverLocation(null);
+      }
+    };
+
+    void AsyncStorage.getItem('authToken')
+      .then((token) => {
+        if (!active || !token) return;
+        const refresh = () => {
+          void refreshRide(token).catch((error: unknown) => {
+            if (active) setRideNotice(error instanceof Error ? error.message : 'Could not refresh ride status.');
+          });
+        };
+        refresh();
+        timer = setInterval(refresh, 6000);
+      })
+      .catch((error: unknown) => {
+        if (active) setRideNotice(error instanceof Error ? error.message : 'Could not load ride updates.');
+      });
+
+    return () => {
+      active = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [activeRideId]);
+
+  useEffect(() => {
+    if (!activeRideId || !activeRide || !activeRideStatuses.has(activeRide.ride_status)) return;
+    let active = true;
+    let socket: WebSocket | null = null;
+    void AsyncStorage.getItem('authToken')
+      .then((token) => {
+        if (!active || !token) return;
+        socket = connectRideUpdates(token, activeRideId, (event, connectedSocket) => {
+          if (event.type === 'authenticated') {
+            connectedSocket.send(JSON.stringify({ type: 'ride:location:subscribe' }));
+          }
+          if (event.type === 'ride:location:updated') {
+            const location = coordinatesFrom(event.location);
+            if (location) setDriverLocation(location);
+          }
+          if (event.type === 'ride:accepted') {
+            setActiveRide((current) => current ? { ...current, ride_status: 'accepted' } : current);
+          }
+          const rideStatus = event.ride_status;
+          if (typeof rideStatus === 'string') {
+            setActiveRide((current) => current ? { ...current, ride_status: rideStatus } : current);
+          }
+          if (event.type === 'ride:cancelled') {
+            setActiveRide((current) => current ? { ...current, ride_status: 'cancelled' } : current);
+          }
+        }, (error) => {
+          if (active) setRideNotice(error.message);
+        });
+      })
+      .catch((error: unknown) => {
+        if (active) setRideNotice(error instanceof Error ? error.message : 'Could not connect to ride updates.');
+      });
+
+    return () => {
+      active = false;
+      socket?.close();
+    };
+  }, [activeRideId, activeRide?.ride_status]);
 
   const handleLogout = async () => {
     try {
@@ -186,6 +320,10 @@ export default function PassengerDashboard() {
       setBookingMessage('Choose or enter your destination.');
       return;
     }
+    if (!pickupCoordinates) {
+      setBookingMessage('Set your pickup with “Use my current location” so nearby drivers can find your request.');
+      return;
+    }
     setBookingSubmitting(true);
     setBookingMessage('');
     try {
@@ -208,12 +346,49 @@ export default function PassengerDashboard() {
         destination: destination.trim(),
         passengerCount,
       });
+      await AsyncStorage.setItem('activeRideId', ride._id);
+      setActiveRide(null);
+      setAssignedDriver(null);
+      setDriverLocation(null);
+      setRideNotice('');
+      setActiveRideId(ride._id);
       setBookingMessage(`Ride request sent. Waiting for a driver to accept (request ${ride._id}).`);
       setBookingSucceeded(true);
     } catch (error) {
       setBookingMessage(error instanceof Error ? error.message : 'The ride request could not be sent.');
     } finally {
       setBookingSubmitting(false);
+    }
+  };
+
+  const handleCancelRide = async () => {
+    if (!activeRideId || rideActionBusy) return;
+    setRideActionBusy(true);
+    setRideNotice('');
+    try {
+      const token = await AsyncStorage.getItem('authToken');
+      if (!token) throw new Error('Your sign-in has expired. Please sign in again.');
+      const ride = await cancelRide(token, activeRideId);
+      setActiveRide(ride);
+      setAssignedDriver(null);
+      setDriverLocation(null);
+    } catch (error) {
+      setRideNotice(error instanceof Error ? error.message : 'Could not cancel this ride.');
+    } finally {
+      setRideActionBusy(false);
+    }
+  };
+
+  const dismissRide = async () => {
+    try {
+      await AsyncStorage.removeItem('activeRideId');
+      setActiveRideId('');
+      setActiveRide(null);
+      setAssignedDriver(null);
+      setDriverLocation(null);
+      setRideNotice('');
+    } catch {
+      setRideNotice('Could not clear the completed ride from this device.');
     }
   };
 
@@ -396,6 +571,76 @@ export default function PassengerDashboard() {
           </Text>
         </View>
 
+        {activeRideId && (
+          <View style={styles.rideTrackingPanel}>
+            <View style={styles.rideTrackingHeader}>
+              <View>
+                <Text style={styles.sectionKicker}>LIVE RIDE</Text>
+                <Text style={styles.sectionTitle}>
+                  {activeRide ? activeRide.ride_status.replace(/_/g, ' ') : 'Connecting…'}
+                </Text>
+              </View>
+              {activeRide && ['requested', 'accepted', 'driver_arriving', 'driver_arrived'].includes(activeRide.ride_status) && (
+                <Pressable
+                  accessibilityRole="button"
+                  style={[styles.cancelRideButton, rideActionBusy && styles.disabled]}
+                  onPress={() => void handleCancelRide()}
+                  disabled={rideActionBusy}
+                >
+                  <Text style={styles.cancelRideText}>{rideActionBusy ? 'Please wait…' : 'Cancel ride'}</Text>
+                </Pressable>
+              )}
+            </View>
+            {activeRide && (
+              <>
+                <Text style={styles.rideRouteText}>
+                  {activeRide.pickup_location} → {activeRide.destination}
+                </Text>
+                {assignedDriver && (
+                  <View style={styles.assignedDriver}>
+                    {assignedDriver.profile_photo_url ? (
+                      <Image source={{ uri: assignedDriver.profile_photo_url }} style={styles.driverPhoto} />
+                    ) : (
+                      <View style={styles.driverPhotoPlaceholder}>
+                        <MaterialCommunityIcons name="account" size={20} color={colors.green} />
+                      </View>
+                    )}
+                    <View style={styles.assignedDriverDetails}>
+                      <Text style={styles.driverName}>{assignedDriver.name || 'Assigned driver'}</Text>
+                      {!!assignedDriver.vehicle_type && (
+                        <Text style={styles.assignedDriverMeta}>{assignedDriver.vehicle_type}</Text>
+                      )}
+                      {!!assignedDriver.vehicle_number && (
+                        <Text style={styles.assignedDriverMeta}>{assignedDriver.vehicle_number}</Text>
+                      )}
+                      {!!assignedDriver.phone && (
+                        <Text style={styles.assignedDriverMeta}>{assignedDriver.phone}</Text>
+                      )}
+                      {typeof assignedDriver.rating === 'number' && (
+                        <Text style={styles.assignedDriverMeta}>Rating: {assignedDriver.rating}</Text>
+                      )}
+                    </View>
+                  </View>
+                )}
+                {driverLocation && (
+                  <Text style={styles.locationNotice}>
+                    Driver location: {driverLocation.latitude.toFixed(5)}, {driverLocation.longitude.toFixed(5)}
+                  </Text>
+                )}
+                {activeRide.fare_estimate !== null && activeRide.fare_estimate !== undefined && (
+                  <Text style={styles.assignedDriverMeta}>Fare: ₹{activeRide.fare_estimate}</Text>
+                )}
+                {['completed', 'cancelled'].includes(activeRide.ride_status) && (
+                  <Pressable accessibilityRole="button" onPress={() => void dismissRide()} style={styles.dismissRideButton}>
+                    <Text style={styles.dismissRideText}>Dismiss ride</Text>
+                  </Pressable>
+                )}
+              </>
+            )}
+            {!!rideNotice && <Text accessibilityRole="alert" style={styles.bookingError}>{rideNotice}</Text>}
+          </View>
+        )}
+
         <View style={styles.sectionHeader}>
           <View>
             <Text style={styles.sectionKicker}>A FEW PLACES TO START</Text>
@@ -536,6 +781,20 @@ const styles = StyleSheet.create({
   artRickshaw: { position: 'absolute', bottom: 20, right: '22%' },
   serviceNote: { flexDirection: 'row', alignItems: 'flex-start', gap: 9, borderBottomWidth: 1, borderBottomColor: colors.line, paddingVertical: 13 },
   serviceNoteText: { color: colors.muted, fontSize: 11, lineHeight: 16, flex: 1 },
+  rideTrackingPanel: { padding: 15, marginTop: 16, borderRadius: 13, borderWidth: 1, borderColor: colors.line, backgroundColor: '#FFFFFF' },
+  rideTrackingHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  rideRouteText: { color: colors.text, fontSize: 12, fontWeight: '700', marginTop: 12 },
+  assignedDriver: { flexDirection: 'row', alignItems: 'center', gap: 10, borderTopWidth: 1, borderTopColor: colors.line, marginTop: 12, paddingTop: 12 },
+  driverPhoto: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#E5F6E9' },
+  driverPhotoPlaceholder: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#E5F6E9', alignItems: 'center', justifyContent: 'center' },
+  assignedDriverDetails: { flex: 1, gap: 2 },
+  driverName: { color: colors.text, fontSize: 13, fontWeight: '900' },
+  assignedDriverMeta: { color: colors.muted, fontSize: 10 },
+  locationNotice: { color: colors.green, fontSize: 10, fontWeight: '700', marginTop: 11 },
+  cancelRideButton: { paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8, backgroundColor: '#FFF0EE' },
+  cancelRideText: { color: '#A43D32', fontSize: 10, fontWeight: '800' },
+  dismissRideButton: { alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 8, marginTop: 10, borderRadius: 8, backgroundColor: '#E8F5EB' },
+  dismissRideText: { color: colors.green, fontSize: 10, fontWeight: '800' },
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end', marginTop: 21, marginBottom: 12 },
   sectionKicker: { color: colors.green, fontSize: 9, fontWeight: '900', letterSpacing: 1 },
   sectionTitle: { color: colors.text, fontSize: 21, fontWeight: '900', marginTop: 4 },

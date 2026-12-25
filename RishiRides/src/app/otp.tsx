@@ -64,7 +64,7 @@ export default function OtpScreen() {
       await AsyncStorage.multiSet(values);
       router.replace(
         role === 'driver'
-          ? '/dashboards/Drivers/driver-dashboard'
+          ? '/dashboards/drivers/driver-dashboard'
           : '/dashboards/passenger/passenger'
       );
     } catch (error) {

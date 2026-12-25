@@ -10,13 +10,14 @@ import {
   View,
 } from 'react-native';
 import AuthLayout from '../components/auth-layout';
-import { loginUser } from '../api/login';
+import { loginDriver, loginUser } from '../api/login';
 
 const rememberedMobileKey = 'rememberedMobile';
 
 export default function LoginScreen() {
   const router = useRouter();
-  const { flow } = useLocalSearchParams<{ flow?: string }>();
+  const { flow, role } = useLocalSearchParams<{ flow?: string; role?: 'passenger' | 'driver' }>();
+  const driverLogin = role === 'driver';
   const [mobile, setMobile] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -50,7 +51,7 @@ export default function LoginScreen() {
       return;
     }
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    if (!driverLogin && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setNotice('Enter the Gmail address linked to your account.');
       return;
     }
@@ -62,6 +63,19 @@ export default function LoginScreen() {
 
     try {
       setLoading(true);
+      if (driverLogin) {
+        const response = await loginDriver({ phone: cleanMobile, password });
+        await AsyncStorage.multiSet([
+          ['isLoggedIn', 'true'],
+          ['userRole', 'driver'],
+          ['userMobile', cleanMobile],
+          ['authToken', response.access_token],
+          ['refreshToken', response.refresh_token],
+        ]);
+        router.replace('/dashboards/drivers/driver-dashboard');
+        return;
+      }
+
       const response = await loginUser({
         email: cleanEmail,
         mobile: cleanMobile,
@@ -111,40 +125,44 @@ export default function LoginScreen() {
 
       <View style={styles.heading}>
         <View style={styles.headingIcon}>
-          <MaterialCommunityIcons name="account" size={22} color="#FFFFFF" />
+          <MaterialCommunityIcons name={driverLogin ? 'steering' : 'account'} size={22} color="#FFFFFF" />
         </View>
         <View style={styles.headingCopy}>
-          <Text style={styles.title}>Passenger Login</Text>
+          <Text style={styles.title}>{driverLogin ? 'Driver Login' : 'Passenger Login'}</Text>
           <Text style={styles.subtitle}>Enter your details to continue</Text>
         </View>
       </View>
 
-      <Text style={styles.label}>GMAIL ADDRESS</Text>
-      <View style={styles.inputContainer}>
-        <MaterialCommunityIcons name="email-outline" size={19} color="#68818A" />
-        <TextInput
-          accessibilityLabel="Gmail address"
-          style={styles.input}
-          placeholder="Enter your Gmail address"
-          placeholderTextColor="#9AAAB0"
-          value={email}
-          onChangeText={(value) => {
-            setEmail(value);
-            setNotice('');
-          }}
-          keyboardType="email-address"
-          autoCapitalize="none"
-          autoComplete="email"
-        />
-      </View>
+      {!driverLogin && (
+        <>
+          <Text style={styles.label}>GMAIL ADDRESS</Text>
+          <View style={styles.inputContainer}>
+            <MaterialCommunityIcons name="email-outline" size={19} color="#68818A" />
+            <TextInput
+              accessibilityLabel="Gmail address"
+              style={styles.input}
+              placeholder="Enter your Gmail address"
+              placeholderTextColor="#9AAAB0"
+              value={email}
+              onChangeText={(value) => {
+                setEmail(value);
+                setNotice('');
+              }}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              autoComplete="email"
+            />
+          </View>
+        </>
+      )}
 
-      <Text style={styles.label}>MOBILE NUMBER</Text>
+      <Text style={styles.label}>{driverLogin ? 'DRIVER PHONE NUMBER' : 'MOBILE NUMBER'}</Text>
       <View style={styles.inputContainer}>
         <MaterialCommunityIcons name="cellphone" size={19} color="#68818A" />
         <TextInput
-          accessibilityLabel="Mobile number"
+          accessibilityLabel={driverLogin ? 'Driver phone number' : 'Mobile number'}
           style={styles.input}
-          placeholder="Enter your mobile number"
+          placeholder={driverLogin ? 'Enter your driver phone number' : 'Enter your mobile number'}
           placeholderTextColor="#9AAAB0"
           value={mobile}
           onChangeText={(text) => {
@@ -224,17 +242,40 @@ export default function LoginScreen() {
       </Pressable>
 
       <View style={styles.switchRow}>
-        <Text style={styles.switchText}>Don&apos;t have an account?</Text>
+        {driverLogin ? (
+          <>
+            <Text style={styles.switchText}>Passenger instead?</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => router.replace({ pathname: '/login', params: flow === 'booking' ? { role: 'passenger', flow } : { role: 'passenger' } })}
+            >
+              <Text style={styles.switchLink}>Passenger login</Text>
+            </Pressable>
+          </>
+        ) : (
+          <>
+            <Text style={styles.switchText}>Don&apos;t have an account?</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => router.push({
+                pathname: '/signup',
+                params: flow === 'booking' ? { role: 'passenger', flow: 'booking' } : { role: 'passenger' },
+              })}
+            >
+              <Text style={styles.switchLink}>Sign up</Text>
+            </Pressable>
+          </>
+        )}
+      </View>
+      {!driverLogin && (
         <Pressable
           accessibilityRole="button"
-          onPress={() => router.push({
-            pathname: '/signup',
-            params: flow === 'booking' ? { role: 'passenger', flow: 'booking' } : { role: 'passenger' },
-          })}
+          style={styles.driverLoginLink}
+          onPress={() => router.push({ pathname: '/login', params: { role: 'driver' } })}
         >
-          <Text style={styles.switchLink}>Sign up</Text>
+          <Text style={styles.switchLink}>Driver sign in</Text>
         </Pressable>
-      </View>
+      )}
 
       <View style={styles.securityRow}>
         <MaterialCommunityIcons name="shield-check-outline" size={16} color="#078653" />
@@ -362,6 +403,10 @@ const styles = StyleSheet.create({
   switchText: {
     color: '#71838A',
     fontSize: 10,
+  },
+  driverLoginLink: {
+    alignSelf: 'center',
+    padding: 8,
   },
   switchLink: {
     color: '#087C50',

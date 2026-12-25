@@ -2,7 +2,7 @@ import unittest
 
 from pydantic import ValidationError
 
-from app.routes.rides import RideRequest, can_transition, serialize_ride
+from app.routes.rides import Destination, RideRequest, can_transition, serialize_ride
 
 
 class RideRequestTests(unittest.TestCase):
@@ -33,6 +33,29 @@ class RideRequestTests(unittest.TestCase):
                 **payload,
                 "pickup": {"label": "Pickup", "coordinates": {"latitude": 91, "longitude": 0}},
             })
+
+    def test_request_accepts_address_and_flat_coordinates_from_driver_integration_contract(self):
+        request = RideRequest.model_validate({
+            "pickup": {
+                "latitude": 30.0869,
+                "longitude": 78.2676,
+                "address": "Rishikesh Bus Stand",
+            },
+            "destination": {
+                "latitude": 30.1087,
+                "longitude": 78.2932,
+                "address": "Tapovan, Rishikesh",
+            },
+            "vehicle_type": "bike",
+            "payment_method": "cash",
+        })
+
+        self.assertEqual(request.pickup.label, "Rishikesh Bus Stand")
+        self.assertEqual(request.pickup.coordinates.latitude, 30.0869)
+        self.assertIsInstance(request.destination, Destination)
+        self.assertEqual(request.destination.label, "Tapovan, Rishikesh")
+        self.assertEqual(request.destination.coordinates.longitude, 78.2932)
+        self.assertEqual(request.passenger_count, 1)
 
     def test_driver_status_transitions_are_sequential(self):
         self.assertTrue(can_transition("accepted", "in_progress"))

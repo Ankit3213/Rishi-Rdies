@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pymongo import ReturnDocument
 
 from app.database import rides, users
@@ -21,8 +21,30 @@ class Coordinates(BaseModel):
 
 
 class Pickup(BaseModel):
-    label: str = Field(min_length=1, max_length=200)
+    label: str = Field(
+        min_length=1,
+        max_length=200,
+        validation_alias=AliasChoices("label", "address"),
+    )
     coordinates: Coordinates | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_coordinates(cls, value):
+        if (
+            isinstance(value, dict)
+            and "coordinates" not in value
+            and "latitude" in value
+            and "longitude" in value
+        ):
+            return {
+                **value,
+                "coordinates": {
+                    "latitude": value["latitude"],
+                    "longitude": value["longitude"],
+                },
+            }
+        return value
 
     @field_validator("label")
     @classmethod
@@ -33,24 +55,61 @@ class Pickup(BaseModel):
         return value
 
 
+class Destination(BaseModel):
+    label: str = Field(min_length=1, max_length=200)
+    coordinates: Coordinates | None = None
+
+    @field_validator("label")
+    @classmethod
+    def trim_label(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Destination label cannot be empty.")
+        return value
+
+
 class RideRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     pickup: Pickup
-    destination: str = Field(min_length=1, max_length=200)
-    passenger_count: int = Field(alias="passengerCount", ge=1, le=6)
+    destination: Destination | str
+    passenger_count: int = Field(default=1, alias="passengerCount", ge=1, le=6)
+    vehicle_type: str | None = Field(default=None, max_length=80)
+    payment_method: str = Field(default="cash", pattern=r"^(cash|upi|card|wallet)$")
 
-    @field_validator("destination")
+    @model_validator(mode="before")
     @classmethod
-    def trim_destination(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("Destination cannot be empty.")
+    def normalize_destination(cls, value):
+        if not isinstance(value, dict):
+            return value
+        normalized = dict(value)
+        destination = normalized.get("destination")
+        if isinstance(destination, dict):
+            normalized["destination"] = {
+                "label": destination.get("address") or destination.get("label") or "",
+                "coordinates": destination.get("coordinates") or (
+                    {"latitude": destination["latitude"], "longitude": destination["longitude"]}
+                    if isinstance(destination.get("latitude"), (int, float))
+                    and isinstance(destination.get("longitude"), (int, float))
+                    else None
+                ),
+            }
+        return normalized
+
+    @field_validator("destination", mode="before")
+    @classmethod
+    def trim_destination(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                raise ValueError("Destination cannot be empty.")
         return value
 
 
 class RideStatusUpdate(BaseModel):
     ride_status: str = Field(pattern=r"^(driver_arriving|driver_arrived|in_progress|completed|cancelled)$")
+    fare_estimate: float | None = Field(default=None, ge=0)
+    payment_method: str | None = Field(default=None, pattern=r"^(cash|upi|card|wallet)$")
 
 
 def can_transition(previous: str, next_status: str) -> bool:
@@ -87,6 +146,7 @@ def serialize_ride(ride: dict) -> dict:
         "pickup_coordinates": ride.get("pickup_coordinates")
         or (ride.get("pickup") or {}).get("coordinates"),
         "destination": ride.get("destination", ""),
+        "destination_coordinates": ride.get("destination_coordinates"),
         "fare_estimate": ride.get("fare_estimate"),
         "ride_status": status,
         "status": status,
@@ -96,6 +156,7 @@ def serialize_ride(ride: dict) -> dict:
         "passenger_mobile": ride.get("passenger_mobile"),
         "passenger_count": ride.get("passenger_count"),
         "vehicle_type": ride.get("vehicle_type"),
+        "payment_method": ride.get("payment_method", "cash"),
         "requested_at": _iso(ride.get("requested_at") or ride.get("createdAt")),
         "completed_at": _iso(ride.get("completed_at")),
     }
@@ -110,15 +171,19 @@ def _ride_id(value: str) -> ObjectId:
 @router.post("")
 async def create_ride(data: RideRequest, passenger=Depends(current_passenger)):
     requested_at = datetime.now(timezone.utc)
+    destination_label = data.destination.label.strip() if isinstance(data.destination, Destination) else data.destination.strip()
+    destination_coordinates = data.destination.coordinates.model_dump() if isinstance(data.destination, Destination) and data.destination.coordinates else None
     ride = {
         "passenger_id": passenger["_id"],
         "passenger_name": passenger.get("name") or passenger.get("full_name"),
         "passenger_mobile": passenger.get("mobile") or passenger.get("phone"),
         "pickup_location": data.pickup.label.strip(),
         "pickup_coordinates": data.pickup.coordinates.model_dump() if data.pickup.coordinates else None,
-        "destination": data.destination.strip(),
+        "destination": destination_label,
+        "destination_coordinates": destination_coordinates,
         "passenger_count": data.passenger_count,
-        "vehicle_type": "E-rickshaw" if data.passenger_count <= 3 else "CNG auto-rickshaw",
+        "vehicle_type": data.vehicle_type or ("E-rickshaw" if data.passenger_count <= 3 else "CNG auto-rickshaw"),
+        "payment_method": data.payment_method,
         "fare_estimate": None,
         "ride_status": "requested",
         "driver_id": None,
@@ -189,6 +254,11 @@ async def reject_ride(ride_id: str, driver=Depends(current_driver)):
     )
     if not updated:
         raise HTTPException(status_code=409, detail="This ride is no longer available.")
+    await ride_connections.broadcast(str(updated["_id"]), {
+        "type": "ride:rejected",
+        "ride_id": str(updated["_id"]),
+        "driver_id": str(driver["_id"]),
+    })
     return {"rejected": True}
 
 
@@ -307,6 +377,8 @@ async def get_assigned_driver(ride_id: str, passenger=Depends(current_passenger)
         "phone": driver.get("phone") or driver.get("mobile"),
         "vehicle_type": driver.get("vehicle_type"),
         "vehicle_number": driver.get("vehicle_number"),
+        "profile_photo_url": driver.get("profile_photo_url") or driver.get("photo_url"),
+        "rating": driver.get("rating", driver.get("average_rating")),
         "ride_status": ride.get("ride_status"),
     }
 
@@ -389,6 +461,8 @@ async def update_ride_status(
                 "ride_status": data.ride_status,
                 "updated_at": now,
                 **({"completed_at": now} if data.ride_status == "completed" else {}),
+                **({"fare_estimate": data.fare_estimate} if data.fare_estimate is not None else {}),
+                **({"payment_method": data.payment_method} if data.payment_method is not None else {}),
             }
         },
         return_document=ReturnDocument.AFTER,
@@ -400,6 +474,17 @@ async def update_ride_status(
             {"_id": driver["_id"], "active_ride_id": updated["_id"]},
             {"$unset": {"active_ride_id": ""}},
         )
+    if data.ride_status == "completed" and data.fare_estimate is not None:
+        driver_earning = round(data.fare_estimate, 2)
+        await rides.update_one(
+            {"_id": updated["_id"]},
+            {"$set": {
+                "fare_estimate": data.fare_estimate,
+                "driver_earning": driver_earning,
+            }},
+        )
+        updated["fare_estimate"] = data.fare_estimate
+        updated["driver_earning"] = driver_earning
     await create_notification(
         updated["passenger_id"],
         f"{updated['_id']}:{updated['ride_status']}:passenger",
@@ -408,6 +493,12 @@ async def update_ride_status(
     )
     if data.ride_status == "cancelled":
         event_type = "ride:cancelled"
+    elif data.ride_status == "driver_arrived":
+        event_type = "ride:arrived"
+    elif data.ride_status == "in_progress":
+        event_type = "ride:started"
+    elif data.ride_status == "completed":
+        event_type = "ride:completed"
     else:
         event_type = "ride:status:updated"
     await ride_connections.broadcast(str(updated["_id"]), {

@@ -122,7 +122,7 @@ async def get_verification_status(driver=Depends(current_driver)):
 async def get_active_rides(driver=Depends(current_driver)):
     cursor = rides.find({
         "driver_id": driver["_id"],
-        "ride_status": {"$in": ["accepted", "in_progress"]},
+        "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
     }).sort("requested_at", -1).limit(50)
     return [serialize_ride(ride) async for ride in cursor]
 

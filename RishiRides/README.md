@@ -18,24 +18,63 @@ Passenger signup and login use the FastAPI OTP endpoints. Passwords are hashed, 
 
 The backend exposes `/docs` for the live OpenAPI contract. Payments and refunds, route calculation, and profile/document uploads explicitly return `503` until their payment gateway, maps provider, or private encrypted file storage is configured; they do not simulate success. FCM device tokens are stored, but outbound push delivery and bank payouts are not configured. Driver earnings are based only on completed rides with a recorded `driver_earning`; withdrawal requests are queued for admin review.
 
-## Ride request API
+## Connecting the passenger and driver apps
 
-The passenger app submits a ride to `POST /rides` with its sign-in token:
+The passenger and driver screens in this project use the same FastAPI backend and MongoDB `rishirides` database. Configure `EXPO_PUBLIC_API_URL` to the backend origin only, without `/api`; API clients append that prefix. For a physical phone, use the development computer's LAN IP, for example `http://192.168.0.101:8000`. Android emulators use `http://10.0.2.2:8000`; web and iOS simulators can use `http://localhost:8000`.
+
+The shared ride flow is:
+
+1. The passenger creates a ride with `POST /api/rides`. Pickup coordinates are needed for nearby driver matching.
+2. The backend saves a `requested` ride and offers it to connected, approved, online drivers within 10 km. The driver app also polls `GET /api/rides/available`.
+3. A driver accepts with `POST /api/rides/{ride_id}/accept`. The backend derives the driver from the bearer token and atomically claims the ride with a conditional database update; the client must not send a driver ID.
+4. The passenger refreshes ride state, fetches `GET /api/rides/{ride_id}/driver`, and joins the ride WebSocket for status/location updates.
+5. The assigned driver advances the ride with `PATCH /api/rides/{ride_id}/status` and shares GPS updates over the same authenticated ride WebSocket.
+
+The passenger client currently sends:
 
 ```json
 {
   "pickup": {
-    "label": "Triveni Ghat",
+    "label": "Rishikesh Bus Stand",
     "coordinates": { "latitude": 30.0869, "longitude": 78.2676 }
   },
-  "destination": "Ram Jhula",
+  "destination": "Tapovan, Rishikesh",
   "passengerCount": 2
 }
 ```
 
-Pickup coordinates are optional. The FastAPI backend validates the request, saves it in the shared `rides` collection, and returns it with status `requested`. It also assigns the vehicle type based on passenger count. The passenger can list their rides with `GET /rides/mine` or cancel a ride that is still requested/accepted with `POST /rides/:rideId/cancel`.
+The API also accepts pickup/destination objects with `address` and flat `latitude`/`longitude` fields, as well as `label` and nested `coordinates`. `passengerCount` defaults to 1 if omitted. Ride states are lowercase: `requested`, `accepted`, `driver_arriving`, `driver_arrived`, `in_progress`, `completed`, and `cancelled`.
 
-The driver app can poll `/api/rides/available` or receive `ride:request:new` notifications over `/api/ws/driver-offers`, accept a ride with `POST /api/rides/:rideId/accept`, and advance it with `PATCH /api/rides/:rideId/status` using `driver_arriving`, `driver_arrived`, `in_progress`, and `completed`. Active ride participants can use `/api/ws/rides/:rideId` for authorized location updates and `ride:location:updated` events. These endpoints use the same MongoDB ride records and require a bearer token for an approved driver account. Only the assigned driver can change a ride's status.
+### REST endpoints
+
+Authenticated routes use `Authorization: Bearer <access_token>`, except public authentication routes and the payment webhook.
+
+| Area | Methods and paths |
+| --- | --- |
+| Health | `GET /`, `GET /health`, `GET /api/health` |
+| Authentication | `POST /api/auth/register`, `/api/auth/login`, `/api/auth/driver/login`, `/api/auth/driver/signup/otp`, `/api/auth/driver/signup`, `/api/auth/verify-otp`, `/api/auth/resend-otp`, `/api/auth/refresh-token`, `/api/auth/logout`, `/api/auth/forgot-password`, `/api/auth/reset-password` |
+| Passenger | `GET`, `PATCH`, `DELETE /api/passengers/me`; `GET /api/passengers/me/rides`; `POST /api/passengers/me/photo`; `PATCH /api/passengers/me/location` |
+| Driver | `GET`, `PATCH /api/drivers/me`; `POST /api/drivers/me/photo`; `GET`, `POST /api/drivers/me/documents`; `GET /api/drivers/me/verification`; `GET /api/drivers/me/rides`, `/api/drivers/me/rides/history`, `/api/drivers/me/stats`, `/api/drivers/me/earnings`, `/api/drivers/me/earnings/today`, `/api/drivers/me/earnings/weekly`, `/api/drivers/me/earnings/monthly`, `/api/drivers/me/transactions`, `/api/drivers/me/wallet`, `/api/drivers/me/withdrawals`; `POST /api/drivers/me/withdraw`; `PATCH /api/drivers/me/location`, `/api/drivers/me/availability`; `GET /api/drivers/{driver_id}/location` |
+| Rides | `POST /api/rides`; `GET /api/rides/mine`, `/api/rides/available`, `/api/rides/{ride_id}`, `/api/rides/{ride_id}/driver`, `/api/rides/{ride_id}/location`, `/api/rides/{ride_id}/route`; `POST /api/rides/{ride_id}/accept`, `/api/rides/{ride_id}/reject`, `/api/rides/{ride_id}/cancel`, `/api/rides/{ride_id}/complete`; `PATCH /api/rides/{ride_id}/status` |
+| Notifications | `GET /api/notifications`; `PATCH /api/notifications/{notification_id}/read`, `/api/notifications/read-all`; `POST`, `DELETE /api/notifications/device-token` |
+| Payments | `POST /api/payments/create`, `/api/payments/verify`, `/api/payments/refund`, `/api/payments/webhook`; `GET /api/payments/history`, `/api/payments/{payment_id}` |
+| Admin | `GET /api/admin/drivers`, `/api/admin/passengers`, `/api/admin/rides`, `/api/admin/earnings`, `/api/admin/withdrawals`; `PATCH /api/admin/drivers/{driver_id}/verify`, `/api/admin/withdrawals/{withdrawal_id}` |
+
+### Realtime WebSocket events
+
+This backend uses authenticated **WebSockets**, not Socket.IO. Connect using `ws://<host>:8000` in development (or `wss://` behind HTTPS). Send `{"type":"authenticate","token":"<access_token>"}` as the first JSON message.
+
+| Connection | Direction | Event / purpose |
+| --- | --- | --- |
+| `/api/ws/driver-offers` | Backend → driver | `ride:request:new` with `ride_id`; fetch the ride from `/api/rides/available` before accepting. Only approved online drivers without an active ride can connect. |
+| `/api/ws/rides/{ride_id}` | Backend → participant | `authenticated`, then authorized ride updates. Only the passenger and assigned driver can join an active ride. |
+| Ride WebSocket | Passenger → backend | `ride:location:subscribe` requests the latest driver location; `passenger:location:update` shares passenger coordinates. |
+| Ride WebSocket | Driver → backend | `driver:location:update` with `{"location":{"latitude":...,"longitude":...}}`. |
+| Ride WebSocket | Backend → passenger and driver | `ride:location:updated` carries location updates; `ride:accepted`, `ride:arrived`, `ride:started`, `ride:completed`, `ride:cancelled`, and `ride:status:updated` carry ride changes. |
+
+`POST /api/rides/{ride_id}/reject` records a driver's decline; the passenger app should keep waiting while other drivers may still accept. REST responses and the ride WebSocket use the lowercase state values listed above.
+
+The backend stores notification/device-token records, but outbound FCM delivery is not configured. Payment/refund routes, route calculation, and profile/photo/document storage explicitly return `503` until their providers are configured. The backend does not calculate a fare or provide driver ratings by default; optional driver photo/rating fields are returned only when present in the driver record. Do not treat client-submitted fares as payment verification.
 
 ## Get started
 
