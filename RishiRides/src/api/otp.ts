@@ -3,11 +3,20 @@ import { API_BASE_URL, authenticationServiceError } from './config';
 export type OtpResponse = {
   verified: boolean;
   token?: string;
+  access_token?: string;
+  refresh_token?: string;
 };
 
 export type ResendOtpResponse = {
   sessionId: string;
   developmentOtp?: string;
+};
+
+export type RefreshedToken = {
+  access_token: string;
+  refresh_token: string;
+  token_type: 'bearer';
+  expires_in: number;
 };
 
 type OtpRequest = {
@@ -32,7 +41,7 @@ export async function verifyOtp(
     throw new Error('Verification is unavailable because the authentication service is not configured.');
   }
 
-  const response = await fetch(`${API_BASE_URL}/auth/verify-otp`, {
+  const response = await fetch(`${API_BASE_URL}/api/auth/verify-otp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
@@ -55,7 +64,7 @@ export async function resendOtp(
     throw new Error('OTP delivery is unavailable because the authentication service is not configured.');
   }
 
-  const response = await fetch(`${API_BASE_URL}/auth/resend-otp`, {
+  const response = await fetch(`${API_BASE_URL}/api/auth/resend-otp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId, mobile }),
@@ -67,4 +76,22 @@ export async function resendOtp(
     throw new Error(await errorMessage(response, 'Unable to resend the OTP.'));
   }
   return response.json() as Promise<ResendOtpResponse>;
+}
+
+export async function refreshAuthToken(refreshToken: string): Promise<RefreshedToken> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/refresh-token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  }).catch(() => {
+    throw authenticationServiceError();
+  });
+  if (!response.ok) {
+    throw new Error(await errorMessage(response, 'Your sign-in expired. Please sign in again.'));
+  }
+  const result = await response.json() as Partial<RefreshedToken>;
+  if (!result.access_token || !result.refresh_token || result.token_type !== 'bearer') {
+    throw new Error('The authentication service returned an invalid refresh response.');
+  }
+  return result as RefreshedToken;
 }

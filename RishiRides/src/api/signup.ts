@@ -15,7 +15,7 @@ export async function signupUser(
     throw new Error('Sign-up is unavailable because the authentication service is not configured.');
   }
 
-  const response = await fetch(`${API_BASE_URL}/auth/register`, {
+  const response = await fetch(`${API_BASE_URL}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...request, role: 'passenger' }),

@@ -36,8 +36,12 @@ class RideRequestTests(unittest.TestCase):
 
     def test_driver_status_transitions_are_sequential(self):
         self.assertTrue(can_transition("accepted", "in_progress"))
+        self.assertTrue(can_transition("accepted", "driver_arriving"))
+        self.assertTrue(can_transition("driver_arriving", "driver_arrived"))
+        self.assertTrue(can_transition("driver_arrived", "in_progress"))
         self.assertTrue(can_transition("in_progress", "completed"))
         self.assertFalse(can_transition("requested", "completed"))
+        self.assertFalse(can_transition("accepted", "driver_arrived"))
         self.assertFalse(can_transition("completed", "in_progress"))
 
     def test_ride_serializer_supports_driver_client_contract(self):

@@ -30,3 +30,6 @@ if ENVIRONMENT != "development" and len(OTP_HASH_SECRET) < 32:
     raise ValueError("Non-development environments require an OTP_HASH_SECRET of at least 32 characters.")
 if not OTP_HASH_SECRET:
     OTP_HASH_SECRET = secrets.token_hex(32)
+JWT_SECRET = os.getenv("JWT_SECRET", OTP_HASH_SECRET)
+if ENVIRONMENT != "development" and len(JWT_SECRET) < 32:
+    raise ValueError("Non-development environments require a JWT_SECRET of at least 32 characters.")

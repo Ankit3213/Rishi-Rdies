@@ -24,6 +24,7 @@ from app.config import (
     SMTP_USER,
 )
 from app.database import db, otp_sessions, users
+from app.services.tokens import create_token, decode_token
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 password_hash = PasswordHash.recommended()
@@ -47,6 +48,14 @@ def hash_otp(value: str) -> str:
     return hmac.new(
         OTP_HASH_SECRET.encode(),
         value.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def hash_private_value(value: str) -> str:
+    return hmac.new(
+        OTP_HASH_SECRET.encode(),
+        value.strip().upper().encode(),
         hashlib.sha256,
     ).hexdigest()
 
@@ -93,10 +102,6 @@ def mask_mobile(mobile: str) -> str:
 def mask_email(email: str) -> str:
     name, domain = email.split("@", 1)
     return (name[:1] + "***@" + domain) if name else "***@" + domain
-
-
-def issue_token():
-    return secrets.token_urlsafe(40)
 
 
 def public_login_response(session, otp=None):
@@ -146,17 +151,38 @@ async def create_otp_session(user, role):
     return public_login_response(session, otp)
 
 
-async def issue_auth_token(user):
-    token = issue_token()
-
-    await db.auth_sessions.insert_one({
-        "userId": str(user["_id"]),
-        "tokenHash": hash_value(token),
-        "createdAt": now(),
-        "expiresAt": now() + timedelta(days=30),
-    })
-
-    return token
+async def issue_auth_tokens(user, session_id=None):
+    session_id = session_id or secrets.token_urlsafe(24)
+    created_at = now()
+    access_lifetime = timedelta(minutes=15)
+    refresh_lifetime = timedelta(days=30)
+    access_token = create_token(user, "access", int(access_lifetime.total_seconds()), session_id)
+    refresh_token = create_token(user, "refresh", int(refresh_lifetime.total_seconds()), session_id)
+    await db.auth_sessions.insert_many([
+        {
+            "userId": str(user["_id"]),
+            "sessionId": session_id,
+            "tokenType": "access",
+            "tokenHash": hash_value(access_token),
+            "createdAt": created_at,
+            "expiresAt": created_at + access_lifetime,
+        },
+        {
+            "userId": str(user["_id"]),
+            "sessionId": session_id,
+            "tokenType": "refresh",
+            "tokenHash": hash_value(refresh_token),
+            "createdAt": created_at,
+            "expiresAt": created_at + refresh_lifetime,
+        },
+    ])
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": int(access_lifetime.total_seconds()),
+        "token": access_token,
+    }
 
 
 class RegisterRequest(BaseModel):
@@ -197,6 +223,7 @@ class DriverSignupOtpRequest(BaseModel):
 class DriverSignupRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=100)
     phone: str = Field(min_length=10, max_length=15)
+    email: EmailStr | None = None
     password: str = Field(min_length=8, max_length=128)
     otp: str = Field(pattern=r"^\d{6}$")
     vehicle_type: str = Field(min_length=1, max_length=80)
@@ -204,6 +231,21 @@ class DriverSignupRequest(BaseModel):
     vehicle_model: str = Field(min_length=1, max_length=80)
     vehicle_colour: str = Field(min_length=1, max_length=50)
     driving_license_number: str = Field(min_length=1, max_length=80)
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str = Field(min_length=1)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    email: EmailStr
+    otp: str = Field(pattern=r"^\d{6}$")
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 @router.post("/register")
@@ -245,7 +287,7 @@ async def register(data: RegisterRequest):
 async def login(data: LoginRequest):
     role = data.role.lower().strip()
 
-    if role not in ("passenger", "driver"):
+    if role not in ("passenger", "driver", "admin"):
         raise HTTPException(400, "Invalid account role.")
 
     mobile = data.mobile.strip()
@@ -282,7 +324,7 @@ async def driver_login(data: DriverLoginRequest):
     ):
         raise HTTPException(401, "Invalid driver login details.")
 
-    return {"access_token": await issue_auth_token(user)}
+    return await issue_auth_tokens(user)
 
 
 @router.post("/driver/signup/otp")
@@ -332,7 +374,11 @@ async def driver_signup(data: DriverSignupRequest):
         )
         raise HTTPException(400, "The driver verification code is incorrect or expired.")
 
-    existing = await users.find_one({"$or": [{"phone": phone}, {"mobile": phone}]})
+    email = str(data.email).strip().lower() if data.email else None
+    duplicate_query = [{"phone": phone}, {"mobile": phone}]
+    if email:
+        duplicate_query.append({"email": email})
+    existing = await users.find_one({"$or": duplicate_query})
     if existing:
         await db.driver_signup_otps.delete_one({"_id": challenge["_id"]})
         raise HTTPException(409, "An account already uses this phone number.")
@@ -352,6 +398,7 @@ async def driver_signup(data: DriverSignupRequest):
         "full_name": data.full_name.strip(),
         "phone": phone,
         "mobile": phone,
+        **({"email": email} if email else {}),
         "passwordHash": password_hash.hash(data.password),
         "role": "driver",
         "isActive": True,
@@ -362,7 +409,7 @@ async def driver_signup(data: DriverSignupRequest):
         "vehicle_number": data.vehicle_number.strip(),
         "vehicle_model": data.vehicle_model.strip(),
         "vehicle_colour": data.vehicle_colour.strip(),
-        "driving_license_number": data.driving_license_number.strip(),
+        "driving_license_hash": hash_private_value(data.driving_license_number),
         "createdAt": created_at,
         "updatedAt": created_at,
     }
@@ -379,7 +426,11 @@ async def driver_signup(data: DriverSignupRequest):
 async def logout(authorization: str | None = Header(default=None)):
     scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() == "bearer" and token:
-        await db.auth_sessions.delete_one({"tokenHash": hash_value(token)})
+        try:
+            claims = decode_token(token)
+            await db.auth_sessions.delete_many({"sessionId": claims["sid"]})
+        except HTTPException:
+            await db.auth_sessions.delete_one({"tokenHash": hash_value(token)})
     return Response(status_code=204)
 
 
@@ -428,9 +479,7 @@ async def verify_otp(data: OtpRequest):
         {"$set": {"isEmailVerified": True, "updatedAt": now()}}
     )
 
-    token = await issue_auth_token(user)
-
-    return {"verified": True, "token": token}
+    return {"verified": True, **await issue_auth_tokens(user)}
 
 
 @router.post("/resend-otp")
@@ -480,3 +529,96 @@ async def resend_otp(data: ResendOtpRequest):
     session["resends"] = session.get("resends", 0) + 1
     session["expiresAt"] = expires_at
     return public_login_response(session, otp)
+
+
+@router.post("/refresh-token")
+async def refresh_token(data: RefreshTokenRequest):
+    claims = decode_token(data.refresh_token, "refresh")
+    token_record = await db.auth_sessions.find_one({
+        "sessionId": claims["sid"],
+        "tokenType": "refresh",
+        "tokenHash": hash_value(data.refresh_token),
+        "expiresAt": {"$gt": now()},
+    })
+    if not token_record or token_record.get("userId") != claims["sub"]:
+        raise HTTPException(status_code=401, detail="The refresh token is invalid or expired.")
+
+    consumed = await db.auth_sessions.delete_one({"_id": token_record["_id"]})
+    if consumed.deleted_count != 1:
+        raise HTTPException(status_code=401, detail="The refresh token has already been used.")
+    await db.auth_sessions.delete_many({"sessionId": claims["sid"]})
+    user = await users.find_one({"_id": ObjectId(claims["sub"]), "isActive": {"$ne": False}})
+    if not user:
+        raise HTTPException(status_code=401, detail="The account is unavailable.")
+    return await issue_auth_tokens(user)
+
+
+@router.post("/forgot-password")
+async def forgot_password(data: ForgotPasswordRequest):
+    email = str(data.email).strip().lower()
+    user = await users.find_one({"email": email, "isActive": {"$ne": False}})
+    if not user or not user.get("mobile"):
+        return {"detail": "If an account exists for this email, a verification code has been sent."}
+
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    session_id = secrets.token_urlsafe(24)
+    session = {
+        "sessionId": session_id,
+        "userId": str(user["_id"]),
+        "email": email,
+        "otpHash": hash_otp(otp),
+        "attempts": 0,
+        "expiresAt": now() + timedelta(minutes=OTP_EXPIRE_MINUTES),
+    }
+    await db.password_reset_sessions.delete_many({"userId": str(user["_id"])})
+    await db.password_reset_sessions.insert_one(session)
+    try:
+        await deliver_otp(email, otp)
+    except HTTPException:
+        await db.password_reset_sessions.delete_one({"sessionId": session_id})
+        raise
+    response = {
+        "session_id": session_id,
+        "detail": "If an account exists for this email, a verification code has been sent.",
+    }
+    if OTP_PROVIDER == "simulator" and ENVIRONMENT == "development":
+        response["development_otp"] = otp
+    return response
+
+
+@router.post("/reset-password")
+async def reset_password(data: ResetPasswordRequest):
+    email = str(data.email).strip().lower()
+    session = await db.password_reset_sessions.find_one({
+        "sessionId": data.session_id,
+        "email": email,
+        "expiresAt": {"$gt": now()},
+        "attempts": {"$lt": 5},
+    })
+    if not session:
+        raise HTTPException(status_code=400, detail="The password reset session is invalid or expired.")
+    if not secrets.compare_digest(session["otpHash"], hash_otp(data.otp)):
+        await db.password_reset_sessions.update_one(
+            {"_id": session["_id"], "attempts": {"$lt": 5}},
+            {"$inc": {"attempts": 1}},
+        )
+        raise HTTPException(status_code=400, detail="The verification code is incorrect or expired.")
+
+    consumed = await db.password_reset_sessions.delete_one({
+        "_id": session["_id"],
+        "otpHash": hash_otp(data.otp),
+        "attempts": {"$lt": 5},
+        "expiresAt": {"$gt": now()},
+    })
+    if consumed.deleted_count != 1:
+        raise HTTPException(status_code=400, detail="The password reset session expired or was already used.")
+
+    user = await users.find_one({"_id": ObjectId(session["userId"]), "email": email})
+    if not user:
+        raise HTTPException(status_code=404, detail="The account could not be found.")
+    await users.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"passwordHash": password_hash.hash(data.new_password), "updatedAt": now()}},
+    )
+    await db.auth_sessions.delete_many({"userId": str(user["_id"])})
+    return {"reset": True}

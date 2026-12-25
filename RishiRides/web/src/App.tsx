@@ -44,7 +44,7 @@ async function authRequest<T>(path: string, body: unknown): Promise<T> {
     throw new Error('Secure account access is not configured. No credentials were sent.');
   }
 
-  const response = await fetch(`${apiBase}/auth/${path}`, {
+  const response = await fetch(`${apiBase}/api/auth/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -557,15 +557,23 @@ function AccountPage({ mode }: { mode: 'sign-in' | 'sign-up' }) {
     setMessage('');
     setBusy(true);
     try {
-      const result = await authRequest<{ verified?: boolean; token?: string; role?: 'passenger' }>(
+      const result = await authRequest<{
+        verified?: boolean;
+        token?: string;
+        access_token?: string;
+        refresh_token?: string;
+        role?: 'passenger';
+      }>(
         'verify-otp',
         { sessionId: challenge.sessionId, mobile: challenge.mobile, otp },
       );
-      if (!result.verified || !result.token) {
+      const accessToken = result.access_token || result.token;
+      if (!result.verified || !accessToken) {
         throw new Error('The verification code could not be confirmed. Please try again.');
       }
       sessionStorage.setItem('rishirides.auth', JSON.stringify({
-        token: result.token,
+        token: accessToken,
+        refreshToken: result.refresh_token,
         mobile: challenge.mobile,
         role: result.role ?? 'passenger',
       }));

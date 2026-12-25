@@ -58,7 +58,9 @@ export default function OtpScreen() {
         ['userRole', role],
         ['userMobile', mobile],
       ];
-      if (result.token) values.push(['authToken', result.token]);
+      const accessToken = result.access_token || result.token;
+      if (accessToken) values.push(['authToken', accessToken]);
+      if (result.refresh_token) values.push(['refreshToken', result.refresh_token]);
       await AsyncStorage.multiSet(values);
       router.replace(
         role === 'driver'

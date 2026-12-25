@@ -5,9 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pymongo import ReturnDocument
 
-from app.database import rides
-from app.services.auth import current_driver, current_passenger, require_approved_driver
+from app.database import rides, users
+from app.services.auth import current_driver, current_passenger, current_user, require_approved_driver
 from app.services.driver_offers import driver_offer_connections
+from app.services.geography import distance_km
+from app.services.notification_service import create_notification
+from app.services.ride_connections import ride_connections
 
 router = APIRouter(prefix="/rides", tags=["Rides"])
 
@@ -47,14 +50,20 @@ class RideRequest(BaseModel):
 
 
 class RideStatusUpdate(BaseModel):
-    ride_status: str = Field(pattern=r"^(in_progress|completed|cancelled)$")
+    ride_status: str = Field(pattern=r"^(driver_arriving|driver_arrived|in_progress|completed|cancelled)$")
 
 
 def can_transition(previous: str, next_status: str) -> bool:
     return (previous, next_status) in {
+        ("accepted", "driver_arriving"),
+        ("driver_arriving", "driver_arrived"),
+        ("driver_arrived", "in_progress"),
         ("accepted", "in_progress"),
+        ("driver_arriving", "in_progress"),
         ("in_progress", "completed"),
         ("accepted", "cancelled"),
+        ("driver_arriving", "cancelled"),
+        ("driver_arrived", "cancelled"),
         ("in_progress", "cancelled"),
     }
 
@@ -135,14 +144,52 @@ async def cancel_ride(ride_id: str, passenger=Depends(current_passenger)):
         {
             "_id": _ride_id(ride_id),
             "passenger_id": passenger["_id"],
-            "ride_status": {"$in": ["requested", "accepted"]},
+            "ride_status": {"$in": ["requested", "accepted", "driver_arriving", "driver_arrived"]},
         },
         {"$set": {"ride_status": "cancelled", "updated_at": datetime.now(timezone.utc)}},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
         raise HTTPException(status_code=409, detail="The ride was not found or can no longer be cancelled.")
+    if updated.get("driver_id"):
+        await users.update_one(
+            {"_id": updated["driver_id"], "active_ride_id": updated["_id"]},
+            {"$unset": {"active_ride_id": ""}},
+        )
+        await create_notification(
+            updated["driver_id"],
+            f"{updated['_id']}:cancelled:driver",
+            "Ride cancelled",
+            "The passenger cancelled the ride.",
+        )
+    await ride_connections.broadcast(str(updated["_id"]), {
+        "type": "ride:cancelled",
+        "ride_id": str(updated["_id"]),
+    })
     return {"ride": serialize_ride(updated)}
+
+
+@router.post("/{ride_id}/reject")
+async def reject_ride(ride_id: str, driver=Depends(current_driver)):
+    require_approved_driver(driver)
+    if (driver.get("availability_status") or driver.get("availabilityStatus")) != "online":
+        raise HTTPException(status_code=409, detail="Go online before rejecting a ride.")
+    updated = await rides.find_one_and_update(
+        {
+            "_id": _ride_id(ride_id),
+            "ride_status": "requested",
+            "driver_id": None,
+            "rejected_by": {"$ne": driver["_id"]},
+        },
+        {
+            "$addToSet": {"rejected_by": driver["_id"]},
+            "$set": {"updated_at": datetime.now(timezone.utc)},
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="This ride is no longer available.")
+    return {"rejected": True}
 
 
 @router.get("/available")
@@ -150,8 +197,37 @@ async def available_rides(driver=Depends(current_driver)):
     require_approved_driver(driver)
     if (driver.get("availability_status") or driver.get("availabilityStatus")) != "online":
         return []
-    cursor = rides.find({"ride_status": "requested", "driver_id": None}).sort("requested_at", 1).limit(50)
-    return [serialize_ride(ride) async for ride in cursor]
+    if driver.get("active_ride_id") or not driver.get("current_location"):
+        return []
+    cursor = rides.find({
+        "ride_status": "requested",
+        "driver_id": None,
+        "rejected_by": {"$ne": driver["_id"]},
+        "pickup_coordinates": {"$ne": None},
+    }).sort("requested_at", 1).limit(100)
+    available = []
+    async for ride in cursor:
+        if distance_km(ride["pickup_coordinates"], driver["current_location"]) <= 10:
+            available.append(serialize_ride(ride))
+            if len(available) == 50:
+                break
+    return available
+
+
+@router.get("/{ride_id}")
+async def get_ride(ride_id: str, user=Depends(current_user)):
+    ride = await rides.find_one({"_id": _ride_id(ride_id)})
+    if not ride:
+        raise HTTPException(status_code=404, detail="Ride not found.")
+    if user.get("role") == "passenger":
+        authorized = ride.get("passenger_id") == user["_id"]
+    elif user.get("role") == "driver":
+        authorized = ride.get("driver_id") == user["_id"]
+    else:
+        authorized = user.get("role") == "admin"
+    if not authorized:
+        raise HTTPException(status_code=403, detail="You are not allowed to view this ride.")
+    return {"ride": serialize_ride(ride)}
 
 
 @router.post("/{ride_id}/accept")
@@ -160,8 +236,27 @@ async def accept_ride(ride_id: str, driver=Depends(current_driver)):
     if (driver.get("availability_status") or driver.get("availabilityStatus")) != "online":
         raise HTTPException(status_code=409, detail="Go online before accepting a ride.")
 
+    object_id = _ride_id(ride_id)
+    claimed_driver = await users.find_one_and_update(
+        {
+            "_id": driver["_id"],
+            "role": "driver",
+            "$and": [
+                {"$or": [{"availability_status": "online"}, {"availabilityStatus": "online"}]},
+                {"$or": [
+                    {"active_ride_id": None},
+                    {"active_ride_id": {"$exists": False}},
+                ]},
+            ],
+        },
+        {"$set": {"active_ride_id": object_id}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed_driver:
+        raise HTTPException(status_code=409, detail="You already have an active ride or are unavailable.")
+
     updated = await rides.find_one_and_update(
-        {"_id": _ride_id(ride_id), "ride_status": "requested", "driver_id": None},
+        {"_id": object_id, "ride_status": "requested", "driver_id": None},
         {
             "$set": {
                 "ride_status": "accepted",
@@ -172,8 +267,101 @@ async def accept_ride(ride_id: str, driver=Depends(current_driver)):
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
+        await users.update_one(
+            {"_id": driver["_id"], "active_ride_id": object_id},
+            {"$unset": {"active_ride_id": ""}},
+        )
         raise HTTPException(status_code=409, detail="This ride is no longer available.")
+    await ride_connections.broadcast(str(updated["_id"]), {
+        "type": "ride:accepted",
+        "ride_id": str(updated["_id"]),
+        "driver_id": str(driver["_id"]),
+    })
+    await create_notification(
+        updated["passenger_id"],
+        f"{updated['_id']}:accepted:passenger",
+        "Driver accepted your ride",
+        "A driver has accepted your ride request.",
+    )
     return serialize_ride(updated)
+
+
+@router.get("/{ride_id}/driver")
+async def get_assigned_driver(ride_id: str, passenger=Depends(current_passenger)):
+    ride = await rides.find_one({
+        "_id": _ride_id(ride_id),
+        "passenger_id": passenger["_id"],
+    })
+    if not ride or not ride.get("driver_id"):
+        raise HTTPException(status_code=404, detail="No driver is assigned to this ride.")
+    driver = await users.find_one({
+        "_id": ride["driver_id"],
+        "role": "driver",
+        "isActive": {"$ne": False},
+    })
+    if not driver:
+        raise HTTPException(status_code=404, detail="The assigned driver could not be found.")
+    return {
+        "id": str(driver["_id"]),
+        "name": driver.get("full_name") or driver.get("name", ""),
+        "phone": driver.get("phone") or driver.get("mobile"),
+        "vehicle_type": driver.get("vehicle_type"),
+        "vehicle_number": driver.get("vehicle_number"),
+        "ride_status": ride.get("ride_status"),
+    }
+
+
+@router.post("/{ride_id}/complete")
+async def complete_ride(ride_id: str, driver=Depends(current_driver)):
+    return await update_ride_status(
+        ride_id,
+        RideStatusUpdate(ride_status="completed"),
+        driver,
+    )
+
+
+@router.get("/{ride_id}/location")
+async def get_ride_location(ride_id: str, user=Depends(current_user)):
+    ride = await rides.find_one({
+        "_id": _ride_id(ride_id),
+        "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+    })
+    if not ride:
+        raise HTTPException(status_code=404, detail="No active ride was found.")
+    passenger_id = ride.get("passenger_id")
+    driver_id = ride.get("driver_id")
+    if user.get("role") == "passenger":
+        authorized = user["_id"] == passenger_id
+    elif user.get("role") == "driver":
+        authorized = user["_id"] == driver_id
+    else:
+        authorized = False
+    if not authorized:
+        raise HTTPException(status_code=403, detail="You are not allowed to view this ride location.")
+
+    driver = await users.find_one({"_id": driver_id}) if driver_id else None
+    passenger = await users.find_one({"_id": passenger_id}) if passenger_id else None
+    return {
+        "ride_id": str(ride["_id"]),
+        "driver_location": driver.get("current_location") if driver else None,
+        "passenger_location": passenger.get("current_location") if passenger else None,
+        "updated_at": driver.get("location_updated_at") if driver else None,
+    }
+
+
+@router.get("/{ride_id}/route")
+async def get_ride_route(ride_id: str, user=Depends(current_user)):
+    ride = await rides.find_one({"_id": _ride_id(ride_id)})
+    if not ride:
+        raise HTTPException(status_code=404, detail="Ride not found.")
+    is_party = (
+        user.get("role") == "passenger" and ride.get("passenger_id") == user["_id"]
+    ) or (
+        user.get("role") == "driver" and ride.get("driver_id") == user["_id"]
+    )
+    if not is_party:
+        raise HTTPException(status_code=403, detail="You are not allowed to view this ride route.")
+    raise HTTPException(status_code=503, detail="Route calculation is unavailable until a maps provider is configured.")
 
 
 @router.patch("/{ride_id}/status")
@@ -207,4 +395,24 @@ async def update_ride_status(
     )
     if not updated:
         raise HTTPException(status_code=409, detail="The ride status changed. Refresh and try again.")
+    if data.ride_status in ("completed", "cancelled"):
+        await users.update_one(
+            {"_id": driver["_id"], "active_ride_id": updated["_id"]},
+            {"$unset": {"active_ride_id": ""}},
+        )
+    await create_notification(
+        updated["passenger_id"],
+        f"{updated['_id']}:{updated['ride_status']}:passenger",
+        "Ride status updated",
+        f"Your ride status is now {updated['ride_status']}.",
+    )
+    if data.ride_status == "cancelled":
+        event_type = "ride:cancelled"
+    else:
+        event_type = "ride:status:updated"
+    await ride_connections.broadcast(str(updated["_id"]), {
+        "type": event_type,
+        "ride_id": str(updated["_id"]),
+        "ride_status": updated["ride_status"],
+    })
     return serialize_ride(updated)

@@ -96,7 +96,7 @@ export default function PassengerDashboard() {
 
   const handleLogout = async () => {
     try {
-      await AsyncStorage.multiRemove(['isLoggedIn', 'userRole', 'userMobile', 'authToken']);
+      await AsyncStorage.multiRemove(['isLoggedIn', 'userRole', 'userMobile', 'authToken', 'refreshToken']);
       router.replace('/landing');
     } catch {
       setBookingMessage('Could not safely sign out. Please try again.');

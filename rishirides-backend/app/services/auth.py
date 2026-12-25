@@ -2,9 +2,13 @@ import hashlib
 from datetime import datetime, timezone
 
 from bson import ObjectId
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.database import db
+from app.services.tokens import decode_token
+
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def _token_hash(token: str) -> str:
@@ -12,25 +16,30 @@ def _token_hash(token: str) -> str:
 
 
 async def user_for_token(token: str):
+    try:
+        claims = decode_token(token, "access")
+    except HTTPException:
+        return None
     session = await db.auth_sessions.find_one({
         "tokenHash": _token_hash(token),
+        "tokenType": "access",
+        "sessionId": claims["sid"],
         "expiresAt": {"$gt": datetime.now(timezone.utc)},
     })
-    if not session or not ObjectId.is_valid(session.get("userId", "")):
+    if not session or session.get("userId") != claims["sub"] or not ObjectId.is_valid(claims["sub"]):
         return None
 
-    user = await db.users.find_one({"_id": ObjectId(session["userId"])})
+    user = await db.users.find_one({"_id": ObjectId(claims["sub"])})
     if not user or not user.get("isActive", True):
         return None
     return user
 
 
-async def current_user(authorization: str | None = Header(default=None)):
-    scheme, _, token = (authorization or "").partition(" ")
-    if scheme.lower() != "bearer" or not token:
+async def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+    if not credentials:
         raise HTTPException(status_code=401, detail="A valid bearer token is required.")
 
-    user = await user_for_token(token)
+    user = await user_for_token(credentials.credentials)
     if not user:
         raise HTTPException(status_code=401, detail="The sign-in token is invalid or expired.")
     return user

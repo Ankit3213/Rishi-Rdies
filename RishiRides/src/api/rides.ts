@@ -1,4 +1,6 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE_URL } from './config';
+import { refreshAuthToken } from './otp';
 
 export type RideRequest = {
   pickup: {
@@ -17,21 +19,38 @@ export type CreatedRide = {
   status: 'requested';
 };
 
-export async function requestRide(token: string, ride: RideRequest): Promise<CreatedRide> {
-  if (!API_BASE_URL) {
-    throw new Error('Ride booking is unavailable because the API URL is not configured.');
-  }
-
-  const response = await fetch(`${API_BASE_URL}/rides`, {
+async function postRide(token: string, ride: RideRequest): Promise<Response> {
+  return fetch(`${API_BASE_URL}/api/rides`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(ride),
-  }).catch(() => {
+  });
+}
+
+export async function requestRide(token: string, ride: RideRequest): Promise<CreatedRide> {
+  if (!API_BASE_URL) {
+    throw new Error('Ride booking is unavailable because the API URL is not configured.');
+  }
+
+  let response = await postRide(token, ride).catch(() => {
     throw new Error('Could not connect to the ride service. Your request was not sent.');
   });
+  if (response.status === 401) {
+    const refreshToken = await AsyncStorage.getItem('refreshToken');
+    if (refreshToken) {
+      const refreshed = await refreshAuthToken(refreshToken);
+      await AsyncStorage.multiSet([
+        ['authToken', refreshed.access_token],
+        ['refreshToken', refreshed.refresh_token],
+      ]);
+      response = await postRide(refreshed.access_token, ride).catch(() => {
+        throw new Error('Could not connect to the ride service. Your request was not sent.');
+      });
+    }
+  }
 
   if (!response.ok) {
     const body = await response.json().catch(() => null) as {

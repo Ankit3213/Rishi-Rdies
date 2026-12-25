@@ -26,7 +26,7 @@ export async function loginUser(
     throw new Error('Sign-in is unavailable because the authentication service is not configured.');
   }
 
-  const response = await fetch(`${API_BASE_URL}/auth/login`, {
+  const response = await fetch(`${API_BASE_URL}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),

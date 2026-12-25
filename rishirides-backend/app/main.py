@@ -1,14 +1,24 @@
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
+from bson import ObjectId
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 
-from app.database import close_database, connect_database
+from app.database import close_database, connect_database, rides, users
 from app.routes.auth import router as auth_router
-from app.routes.drivers import router as drivers_router
+from app.routes.drivers import DriverLocation, router as drivers_router
+from app.routes.platform import (
+    admin_router,
+    notifications_router,
+    passengers_router,
+    payments_router,
+)
 from app.routes.rides import router as rides_router
 from app.services.auth import driver_profile_status, user_for_token
 from app.services.driver_offers import driver_offer_connections
+from app.services.ride_connections import ride_connections
 
 
 @asynccontextmanager
@@ -39,12 +49,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(auth_router)
 app.include_router(auth_router, prefix="/api")
-app.include_router(drivers_router)
+app.include_router(passengers_router, prefix="/api")
 app.include_router(drivers_router, prefix="/api")
-app.include_router(rides_router)
 app.include_router(rides_router, prefix="/api")
+app.include_router(payments_router, prefix="/api")
+app.include_router(notifications_router, prefix="/api")
+app.include_router(admin_router, prefix="/api")
 
 
 @app.get("/")
@@ -74,11 +85,12 @@ async def driver_offers(websocket: WebSocket):
             or driver.get("role") != "driver"
             or driver_profile_status(driver) != "approved"
             or (driver.get("availability_status") or driver.get("availabilityStatus")) != "online"
+            or driver.get("active_ride_id")
         ):
             await websocket.close(code=1008)
             return
 
-        await driver_offer_connections.connect(websocket)
+        await driver_offer_connections.connect(websocket, driver["_id"])
         await websocket.send_json({"type": "authenticated"})
         while True:
             await websocket.receive_text()
@@ -86,3 +98,85 @@ async def driver_offers(websocket: WebSocket):
         pass
     finally:
         driver_offer_connections.disconnect(websocket)
+
+
+@app.websocket("/api/ws/rides/{ride_id}")
+async def ride_updates(websocket: WebSocket, ride_id: str):
+    await websocket.accept()
+    connected = False
+    try:
+        if not ObjectId.is_valid(ride_id):
+            await websocket.close(code=1008)
+            return
+        message = await websocket.receive_json()
+        token = message.get("token") if isinstance(message, dict) and message.get("type") == "authenticate" else None
+        user = await user_for_token(token) if isinstance(token, str) else None
+        ride = await rides.find_one({
+            "_id": ObjectId(ride_id),
+            "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+        })
+        if not user or not ride:
+            await websocket.close(code=1008)
+            return
+        is_driver = user.get("role") == "driver" and user["_id"] == ride.get("driver_id")
+        is_passenger = user.get("role") == "passenger" and user["_id"] == ride.get("passenger_id")
+        if not (is_driver or is_passenger):
+            await websocket.close(code=1008)
+            return
+        if is_driver and driver_profile_status(user) != "approved":
+            await websocket.close(code=1008)
+            return
+
+        await ride_connections.connect(websocket, ride_id)
+        connected = True
+        await websocket.send_json({"type": "authenticated", "ride_id": ride_id})
+        while True:
+            event = await websocket.receive_json()
+            if not isinstance(event, dict):
+                await websocket.close(code=1008)
+                return
+            active_ride = await rides.find_one({
+                "_id": ObjectId(ride_id),
+                "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+                "driver_id": ride.get("driver_id"),
+                "passenger_id": ride.get("passenger_id"),
+            })
+            if not active_ride:
+                await websocket.close(code=1008)
+                return
+            event_type = event.get("type")
+            if event_type == "ride:location:subscribe":
+                driver = await users.find_one({"_id": ride.get("driver_id")}) if ride.get("driver_id") else None
+                await websocket.send_json({
+                    "type": "ride:location:updated",
+                    "ride_id": ride_id,
+                    "location": driver.get("current_location") if driver else None,
+                    "updated_at": driver.get("location_updated_at") if driver else None,
+                })
+                continue
+            expected_event = "driver:location:update" if is_driver else "passenger:location:update"
+            if event_type != expected_event:
+                await websocket.close(code=1008)
+                return
+            try:
+                location = DriverLocation.model_validate(event.get("location"))
+            except (ValidationError, TypeError):
+                await websocket.close(code=1008)
+                return
+            updated_at = datetime.now(timezone.utc)
+            await users.update_one(
+                {"_id": user["_id"]},
+                {"$set": {"current_location": location.model_dump(), "location_updated_at": updated_at}},
+            )
+            await ride_connections.broadcast(ride_id, {
+                "type": "ride:location:updated",
+                "ride_id": ride_id,
+                "role": user["role"],
+                "location": location.model_dump(),
+                "updated_at": updated_at.isoformat(),
+            })
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if connected:
+            ride_connections.disconnect(websocket)
