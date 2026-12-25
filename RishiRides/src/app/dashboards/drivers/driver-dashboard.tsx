@@ -114,6 +114,7 @@ export default function DriverDashboard() {
     ) return;
     let mounted = true;
     let refreshTimer: ReturnType<typeof setInterval> | undefined;
+    let socket: WebSocket | null = null;
 
     const refresh = async () => {
       try {
@@ -124,38 +125,57 @@ export default function DriverDashboard() {
       }
     };
 
-    const socket = connectDriverOffers(token, (event) => {
-      if (event.type === 'ride:request:new') void refresh();
-    }, (error) => {
-      if (mounted) setNotice(error.message);
-    });
+    void AsyncStorage.getItem('authToken')
+      .then((latestToken) => {
+        if (!mounted) return;
+        socket = connectDriverOffers(latestToken || token, (event) => {
+          if (event.type === 'ride:request:new') void refresh();
+        }, (error) => {
+          if (mounted) setNotice(error.message);
+        });
+      })
+      .catch((error: unknown) => {
+        if (mounted) setNotice(error instanceof Error ? error.message : 'Could not load the driver token.');
+      });
     void refresh();
     refreshTimer = setInterval(() => void refresh(), 7000);
 
     return () => {
       mounted = false;
       if (refreshTimer) clearInterval(refreshTimer);
-      socket.close();
+      socket?.close();
     };
   }, [activeRide?.id, activeRide?.ride_status, online, profile?.profile_status, token]);
 
   useEffect(() => {
     if (!token || !activeRide || !activeStatuses.has(activeRide.ride_status)) return;
-    const socket = connectRideUpdates(token, activeRide.id, (event, connectedSocket) => {
-      if (event.type === 'authenticated' && latestLocation.current) {
-        connectedSocket.send(JSON.stringify({
-          type: 'driver:location:update',
-          location: latestLocation.current,
-        }));
-      }
-      if (event.type === 'ride:cancelled') {
-        setActiveRide((current) => current ? { ...current, ride_status: 'cancelled' } : current);
-      }
-    }, (error) => setNotice(error.message));
-    rideSocket.current = socket;
+    let mounted = true;
+    let socket: WebSocket | null = null;
+    void AsyncStorage.getItem('authToken')
+      .then((latestToken) => {
+        if (!mounted) return;
+        socket = connectRideUpdates(latestToken || token, activeRide.id, (event, connectedSocket) => {
+          if (event.type === 'authenticated' && latestLocation.current) {
+            connectedSocket.send(JSON.stringify({
+              type: 'driver:location:update',
+              location: latestLocation.current,
+            }));
+          }
+          if (event.type === 'ride:cancelled') {
+            setActiveRide((current) => current ? { ...current, ride_status: 'cancelled' } : current);
+          }
+        }, (error) => {
+          if (mounted) setNotice(error.message);
+        });
+        rideSocket.current = socket;
+      })
+      .catch((error: unknown) => {
+        if (mounted) setNotice(error instanceof Error ? error.message : 'Could not load the driver token.');
+      });
 
     return () => {
-      socket.close();
+      mounted = false;
+      socket?.close();
       if (rideSocket.current === socket) rideSocket.current = null;
     };
   }, [activeRide?.id, activeRide?.ride_status, token]);
@@ -337,7 +357,7 @@ export default function DriverDashboard() {
           </Pressable>
         </View>
 
-        {profile?.profile_status !== 'approved' && (
+        {profile && profile.profile_status !== 'approved' && (
           <View style={styles.noticeCard}>
             <Text style={styles.cardTitle}>Verification pending</Text>
             <Text style={styles.muted}>Your account must be approved before you can receive ride requests.</Text>
@@ -357,7 +377,9 @@ export default function DriverDashboard() {
               onPress={() => void toggleAvailability()}
               disabled={profile?.profile_status !== 'approved'}
             >
-              <Text style={styles.toggleText}>{online ? 'GO OFFLINE' : 'GO ONLINE'}</Text>
+              <Text style={[styles.toggleText, online && styles.toggleTextOnline]}>
+                {online ? 'GO OFFLINE' : 'GO ONLINE'}
+              </Text>
             </Pressable>
           </View>
         </View>
@@ -466,6 +488,7 @@ const styles = StyleSheet.create({
   toggle: { minHeight: 39, justifyContent: 'center', paddingHorizontal: 13, borderRadius: 9, backgroundColor: '#E8ECE9' },
   toggleOnline: { backgroundColor: colors.green },
   toggleText: { color: colors.text, fontSize: 10, fontWeight: '900' },
+  toggleTextOnline: { color: '#FFFFFF' },
   earningsRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 9 },
   earningsAmount: { color: colors.green, fontSize: 21, fontWeight: '900' },
   status: { alignSelf: 'flex-start', color: colors.green, fontSize: 12, fontWeight: '800', textTransform: 'capitalize', marginTop: 7, marginBottom: 12 },

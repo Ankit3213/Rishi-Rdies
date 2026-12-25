@@ -1,4 +1,4 @@
-import { API_BASE_URL } from './config';
+import { authenticatedRequest } from './authenticated-request';
 import type { PassengerRide, RideCoordinates } from './rides';
 
 export type DriverProfile = {
@@ -25,16 +25,7 @@ async function driverRequest<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers: {
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      Authorization: `Bearer ${token}`,
-      ...options.headers,
-    },
-  }).catch(() => {
-    throw new Error('Could not connect to the driver service.');
-  });
+  const response = await authenticatedRequest(token, path, options);
 
   if (!response.ok) {
     const body = await response.json().catch(() => null) as {

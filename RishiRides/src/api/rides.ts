@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_BASE_URL } from './config';
 import { refreshAuthToken } from './otp';
+import { authenticatedRequest } from './authenticated-request';
 
 export type RideRequest = {
   pickup: {
@@ -46,8 +47,8 @@ export type AssignedDriver = {
   phone: string | null;
   vehicle_type: string | null;
   vehicle_number: string | null;
-  profile_photo_url: string | null;
-  rating: number | null;
+  profile_photo_url?: string | null;
+  rating?: number | null;
   ride_status: string;
 };
 
@@ -106,16 +107,7 @@ async function passengerRideRequest<T>(
   path: string,
   options: RequestInit = {},
 ): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-      ...options.headers,
-    },
-  }).catch(() => {
-    throw new Error('Could not connect to the ride service.');
-  });
+  const response = await authenticatedRequest(token, path, options);
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { detail?: string; error?: { message?: string } } | null;
     throw new Error(body?.detail || body?.error?.message || 'The ride request could not be completed.');
