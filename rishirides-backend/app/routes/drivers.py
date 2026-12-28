@@ -7,6 +7,7 @@ from pymongo import ReturnDocument
 from app.database import db, rides, users
 from app.services.auth import current_driver, current_passenger, driver_profile_status, require_approved_driver
 from app.routes.rides import serialize_ride
+from app.services.ride_connections import ride_connections
 
 router = APIRouter(prefix="/drivers", tags=["Drivers"])
 
@@ -285,13 +286,29 @@ async def get_driver_withdrawals(driver=Depends(current_driver)):
 
 @router.patch("/me/location")
 async def update_location(data: DriverLocation, driver=Depends(current_driver)):
+    updated_at = datetime.now(timezone.utc)
     await users.update_one(
         {"_id": driver["_id"], "role": "driver"},
         {"$set": {
             "current_location": data.model_dump(),
-            "location_updated_at": datetime.now(timezone.utc),
+            "location_updated_at": updated_at,
         }},
     )
+    active_ride_id = driver.get("active_ride_id")
+    if active_ride_id:
+        active_ride = await rides.find_one({
+            "_id": active_ride_id,
+            "driver_id": driver["_id"],
+            "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+        })
+        if active_ride:
+            await ride_connections.broadcast(str(active_ride_id), {
+                "type": "ride:location:updated",
+                "ride_id": str(active_ride_id),
+                "role": "driver",
+                "location": data.model_dump(),
+                "updated_at": updated_at.isoformat(),
+            })
     return None
 
 

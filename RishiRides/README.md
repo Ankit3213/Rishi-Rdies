@@ -24,11 +24,13 @@ The passenger and driver screens in this project use the same FastAPI backend an
 
 The shared ride flow is:
 
-1. The passenger creates a ride with `POST /api/rides`. Pickup coordinates are needed for nearby driver matching.
+1. The passenger searches for and selects a pickup and destination. The passenger creates a ride with `POST /api/rides`; pickup coordinates are needed for nearby driver matching.
 2. The backend saves a `requested` ride and offers it to connected, approved, online drivers within 10 km. The driver app also polls `GET /api/rides/available`.
 3. A driver accepts with `POST /api/rides/{ride_id}/accept`. The backend derives the driver from the bearer token and atomically claims the ride with a conditional database update; the client must not send a driver ID.
-4. The passenger refreshes ride state, fetches `GET /api/rides/{ride_id}/driver`, and joins the ride WebSocket for status/location updates.
-5. The assigned driver advances the ride with `PATCH /api/rides/{ride_id}/status` and shares GPS updates over the same authenticated ride WebSocket.
+4. The passenger refreshes ride state, fetches `GET /api/rides/{ride_id}/driver`, and joins the ride WebSocket for status/location updates. Passengers can opt in to sharing live GPS with the assigned driver.
+5. The assigned driver advances the ride in order: `driver_arriving`, `driver_arrived`, `in_progress`, then `completed`. Driver GPS updates are sent through `PATCH /api/drivers/me/location` and relayed to the passenger over the authenticated ride WebSocket.
+
+Unaccepted ride requests expire after five minutes by default (`RIDE_REQUEST_TIMEOUT_SECONDS`); passenger polling and driver availability checks mark them `no_driver_found`. The passenger map uses OpenStreetMap tiles and Photon address search, while navigation opens Google Maps externally. In-app route/ETA calculation and fare estimates remain unavailable until their providers and rates are configured.
 
 The passenger client currently sends:
 
@@ -38,12 +40,15 @@ The passenger client currently sends:
     "label": "Rishikesh Bus Stand",
     "coordinates": { "latitude": 30.0869, "longitude": 78.2676 }
   },
-  "destination": "Tapovan, Rishikesh",
+  "destination": {
+    "label": "Tapovan, Rishikesh",
+    "coordinates": { "latitude": 30.1087, "longitude": 78.2932 }
+  },
   "passengerCount": 2
 }
 ```
 
-The API also accepts pickup/destination objects with `address` and flat `latitude`/`longitude` fields, as well as `label` and nested `coordinates`. `passengerCount` defaults to 1 if omitted. Ride states are lowercase: `requested`, `accepted`, `driver_arriving`, `driver_arrived`, `in_progress`, `completed`, and `cancelled`.
+The API also accepts pickup/destination objects with `address` and flat `latitude`/`longitude` fields, as well as `label` and nested `coordinates`; destination may also be a plain address string. `passengerCount` defaults to 1 if omitted. Ride states are lowercase: `requested`, `accepted`, `driver_arriving`, `driver_arrived`, `in_progress`, `completed`, `cancelled`, and `no_driver_found`.
 
 ### REST endpoints
 
@@ -68,9 +73,9 @@ This backend uses authenticated **WebSockets**, not Socket.IO. Connect using `ws
 | --- | --- | --- |
 | `/api/ws/driver-offers` | Backend → driver | `ride:request:new` with `ride_id`; fetch the ride from `/api/rides/available` before accepting. Only approved online drivers without an active ride can connect. |
 | `/api/ws/rides/{ride_id}` | Backend → participant | `authenticated`, then authorized ride updates. Only the passenger and assigned driver can join an active ride. |
-| Ride WebSocket | Passenger → backend | `ride:location:subscribe` requests the latest driver location; `passenger:location:update` shares passenger coordinates. |
-| Ride WebSocket | Driver → backend | `driver:location:update` with `{"location":{"latitude":...,"longitude":...}}`. |
-| Ride WebSocket | Backend → passenger and driver | `ride:location:updated` carries location updates; `ride:accepted`, `ride:arrived`, `ride:started`, `ride:completed`, `ride:cancelled`, and `ride:status:updated` carry ride changes. |
+| Ride WebSocket | Passenger → backend | `ride:location:subscribe` requests the other participant's latest location; `passenger:location:update` shares opt-in passenger coordinates; `passenger:location:stop` clears them. |
+| Driver → backend | Driver app | `PATCH /api/drivers/me/location` updates driver GPS; the backend relays updates to the assigned passenger. The WebSocket also accepts `driver:location:update` with `{"location":{"latitude":...,"longitude":...}}`. |
+| Ride WebSocket | Backend → passenger and driver | `ride:location:updated` carries the other participant's location; `ride:accepted`, `ride:arrived`, `ride:started`, `ride:completed`, `ride:cancelled`, `ride:no_driver_found`, and `ride:status:updated` carry ride changes. |
 
 `POST /api/rides/{ride_id}/reject` records a driver's decline; the passenger app should keep waiting while other drivers may still accept. REST responses and the ride WebSocket use the lowercase state values listed above.
 

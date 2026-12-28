@@ -23,6 +23,10 @@ async def connect_database():
         [("driver_id", ASCENDING), ("ride_status", ASCENDING), ("requested_at", DESCENDING)],
         name="fastapi_rides_driver_history",
     )
+    await rides.create_index(
+        [("ride_status", ASCENDING), ("expires_at", ASCENDING)],
+        name="fastapi_rides_expiring_requests",
+    )
     await db.driver_signup_otps.create_index("expiresAt", expireAfterSeconds=0)
     await db.auth_sessions.create_index("tokenHash", unique=True, name="auth_session_token_hash")
     await db.auth_sessions.create_index("sessionId", name="auth_session_family")

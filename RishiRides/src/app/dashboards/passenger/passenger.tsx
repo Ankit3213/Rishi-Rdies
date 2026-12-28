@@ -6,9 +6,11 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -17,6 +19,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { vehicleForPassengerCount } from '../../../domain/ride-rules';
 import { API_BASE_URL } from '../../../api/config';
+import { searchPlaces, type PlaceSearchResult } from '../../../api/places';
 import {
   cancelRide,
   getAssignedDriver,
@@ -28,6 +31,7 @@ import {
   type RideCoordinates,
 } from '../../../api/rides';
 import { connectRideUpdates } from '../../../api/realtime';
+import RideMap from '../../../components/RideMap';
 
 const bookingConfigured = Boolean(API_BASE_URL);
 
@@ -55,6 +59,7 @@ function coordinatesFrom(value: unknown): RideCoordinates | null {
   }
   const { latitude, longitude } = value;
   return typeof latitude === 'number' && typeof longitude === 'number'
+    && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180
     ? { latitude, longitude }
     : null;
 }
@@ -78,7 +83,12 @@ export default function PassengerDashboard() {
   const [riderMobile, setRiderMobile] = useState('');
   const [authReady, setAuthReady] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [pickupCoordinates, setPickupCoordinates] = useState<Location.LocationObjectCoords | null>(null);
+  const [pickupCoordinates, setPickupCoordinates] = useState<RideCoordinates | null>(null);
+  const [destinationCoordinates, setDestinationCoordinates] = useState<RideCoordinates | null>(null);
+  const [placeSearchTarget, setPlaceSearchTarget] = useState<'pickup' | 'destination' | null>(null);
+  const [placeResults, setPlaceResults] = useState<PlaceSearchResult[]>([]);
+  const [placeSearchBusy, setPlaceSearchBusy] = useState(false);
+  const [placeSearchError, setPlaceSearchError] = useState('');
   const [passengerCount, setPassengerCount] = useState(1);
   const [locationLoading, setLocationLoading] = useState(false);
   const [locationTracking, setLocationTracking] = useState(false);
@@ -90,10 +100,13 @@ export default function PassengerDashboard() {
   const [activeRide, setActiveRide] = useState<PassengerRide | null>(null);
   const [assignedDriver, setAssignedDriver] = useState<AssignedDriver | null>(null);
   const [driverLocation, setDriverLocation] = useState<RideCoordinates | null>(null);
+  const [passengerLocation, setPassengerLocation] = useState<RideCoordinates | null>(null);
+  const [shareLiveLocation, setShareLiveLocation] = useState(false);
   const [rideNotice, setRideNotice] = useState('');
   const [rideActionBusy, setRideActionBusy] = useState(false);
   const locationSubscription = useRef<Location.LocationSubscription | null>(null);
   const locationRequestId = useRef(0);
+  const placeSearchRequestId = useRef(0);
 
   const vehicle = useMemo(() => vehicleForPassengerCount(passengerCount), [passengerCount]);
 
@@ -189,20 +202,75 @@ export default function PassengerDashboard() {
     };
   }, [activeRideId]);
 
+  const hasActiveRide = Boolean(activeRide && activeRideStatuses.has(activeRide.ride_status));
+
   useEffect(() => {
-    if (!activeRideId || !activeRide || !activeRideStatuses.has(activeRide.ride_status)) return;
+    if (activeRide && ['completed', 'cancelled', 'no_driver_found'].includes(activeRide.ride_status)) {
+      setShareLiveLocation(false);
+    }
+  }, [activeRide?.ride_status]);
+
+  useEffect(() => {
+    if (!activeRideId || !hasActiveRide) return;
     let active = true;
     let socket: WebSocket | null = null;
+    let passengerLocationSubscription: Location.LocationSubscription | null = null;
+    let rideLocationRequestId = 0;
+
+    const sendPassengerLocation = (coords: Location.LocationObjectCoords, connectedSocket: WebSocket) => {
+      if (connectedSocket.readyState !== WebSocket.OPEN) return;
+      const location = { latitude: coords.latitude, longitude: coords.longitude };
+      setPassengerLocation(location);
+      connectedSocket.send(JSON.stringify({ type: 'passenger:location:update', location }));
+    };
+
+    const startPassengerLocation = async (connectedSocket: WebSocket) => {
+      if (!shareLiveLocation) return;
+      const requestId = ++rideLocationRequestId;
+      passengerLocationSubscription?.remove();
+      passengerLocationSubscription = null;
+      try {
+        const permission = await Location.requestForegroundPermissionsAsync();
+        if (!active || requestId !== rideLocationRequestId) return;
+        if (!permission.granted) {
+          setRideNotice('Location permission was denied. Turn on live sharing to show your location to the driver.');
+          return;
+        }
+        const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+        if (!active || requestId !== rideLocationRequestId) return;
+        sendPassengerLocation(current.coords, connectedSocket);
+        const subscription = await Location.watchPositionAsync(
+          { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 10 },
+          (update) => {
+            if (active && requestId === rideLocationRequestId) {
+              sendPassengerLocation(update.coords, connectedSocket);
+            }
+          },
+        );
+        if (!active || requestId !== rideLocationRequestId) {
+          subscription.remove();
+          return;
+        }
+        passengerLocationSubscription = subscription;
+      } catch {
+        if (active && requestId === rideLocationRequestId) {
+          setRideNotice('Could not share your live location. Check your device permission and try again.');
+        }
+      }
+    };
+
     void AsyncStorage.getItem('authToken')
       .then((token) => {
         if (!active || !token) return;
         socket = connectRideUpdates(token, activeRideId, (event, connectedSocket) => {
           if (event.type === 'authenticated') {
             connectedSocket.send(JSON.stringify({ type: 'ride:location:subscribe' }));
+            void startPassengerLocation(connectedSocket);
           }
           if (event.type === 'ride:location:updated') {
             const location = coordinatesFrom(event.location);
-            if (location) setDriverLocation(location);
+            if (event.role === 'driver') setDriverLocation(location);
+            if (event.role === 'passenger') setPassengerLocation(location);
           }
           if (event.type === 'ride:accepted') {
             setActiveRide((current) => current ? { ...current, ride_status: 'accepted' } : current);
@@ -214,6 +282,9 @@ export default function PassengerDashboard() {
           if (event.type === 'ride:cancelled') {
             setActiveRide((current) => current ? { ...current, ride_status: 'cancelled' } : current);
           }
+          if (event.type === 'ride:no_driver_found') {
+            setActiveRide((current) => current ? { ...current, ride_status: 'no_driver_found' } : current);
+          }
         }, (error) => {
           if (active) setRideNotice(error.message);
         });
@@ -224,9 +295,15 @@ export default function PassengerDashboard() {
 
     return () => {
       active = false;
+      rideLocationRequestId += 1;
+      passengerLocationSubscription?.remove();
+      if (shareLiveLocation && socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'passenger:location:stop' }));
+      }
       socket?.close();
+      setPassengerLocation(null);
     };
-  }, [activeRideId, activeRide?.ride_status]);
+  }, [activeRideId, hasActiveRide, shareLiveLocation]);
 
   const handleLogout = async () => {
     try {
@@ -235,6 +312,56 @@ export default function PassengerDashboard() {
     } catch {
       setBookingMessage('Could not safely sign out. Please try again.');
     }
+  };
+
+  const searchAddress = async (target: 'pickup' | 'destination', queryOverride?: string) => {
+    if (placeSearchBusy) return;
+    const query = queryOverride ?? (target === 'pickup' ? pickup : destination);
+    if (!query.trim()) {
+      setPlaceSearchTarget(target);
+      setPlaceResults([]);
+      setPlaceSearchError('Enter a place name or address to search.');
+      return;
+    }
+
+    setPlaceSearchTarget(target);
+    setPlaceResults([]);
+    setPlaceSearchBusy(true);
+    setPlaceSearchError('');
+    const requestId = ++placeSearchRequestId.current;
+    try {
+      const results = await searchPlaces(query, pickupCoordinates);
+      if (placeSearchRequestId.current !== requestId) return;
+      setPlaceResults(results);
+      if (results.length === 0) setPlaceSearchError('No matching places found. Try another name or enter the address.');
+    } catch (error) {
+      if (placeSearchRequestId.current === requestId) {
+        setPlaceSearchError(error instanceof Error ? error.message : 'Place search could not be completed.');
+      }
+    } finally {
+      if (placeSearchRequestId.current === requestId) setPlaceSearchBusy(false);
+    }
+  };
+
+  const selectPlace = (place: PlaceSearchResult) => {
+    placeSearchRequestId.current += 1;
+    setPlaceSearchBusy(false);
+    if (placeSearchTarget === 'pickup') {
+      locationRequestId.current += 1;
+      locationSubscription.current?.remove();
+      locationSubscription.current = null;
+      setLocationTracking(false);
+      setLocationLoading(false);
+      setPickup(place.label);
+      setPickupCoordinates(place.coordinates);
+    } else if (placeSearchTarget === 'destination') {
+      setDestination(place.label);
+      setDestinationCoordinates(place.coordinates);
+    }
+    setPlaceResults([]);
+    setPlaceSearchTarget(null);
+    setPlaceSearchError('');
+    setBookingMessage('');
   };
 
   const toggleLiveLocation = async () => {
@@ -343,13 +470,21 @@ export default function PassengerDashboard() {
               }
             : {}),
         },
-        destination: destination.trim(),
+        destination: {
+          label: destination.trim(),
+          ...(destinationCoordinates ? { coordinates: destinationCoordinates } : {}),
+        },
         passengerCount,
       });
+      locationRequestId.current += 1;
+      locationSubscription.current?.remove();
+      locationSubscription.current = null;
+      setLocationTracking(false);
       await AsyncStorage.setItem('activeRideId', ride._id);
       setActiveRide(null);
       setAssignedDriver(null);
       setDriverLocation(null);
+      setPassengerLocation(null);
       setRideNotice('');
       setActiveRideId(ride._id);
       setBookingMessage(`Ride request sent. Waiting for a driver to accept (request ${ride._id}).`);
@@ -372,6 +507,7 @@ export default function PassengerDashboard() {
       setActiveRide(ride);
       setAssignedDriver(null);
       setDriverLocation(null);
+      setPassengerLocation(null);
     } catch (error) {
       setRideNotice(error instanceof Error ? error.message : 'Could not cancel this ride.');
     } finally {
@@ -386,9 +522,27 @@ export default function PassengerDashboard() {
       setActiveRide(null);
       setAssignedDriver(null);
       setDriverLocation(null);
+      setPassengerLocation(null);
       setRideNotice('');
     } catch {
       setRideNotice('Could not clear the completed ride from this device.');
+    }
+  };
+
+  const openRideDirections = async () => {
+    if (!activeRide) return;
+    const origin = activeRide.pickup_coordinates
+      ? `${activeRide.pickup_coordinates.latitude},${activeRide.pickup_coordinates.longitude}`
+      : activeRide.pickup_location;
+    const target = activeRide.destination_coordinates
+      ? `${activeRide.destination_coordinates.latitude},${activeRide.destination_coordinates.longitude}`
+      : activeRide.destination;
+    try {
+      await Linking.openURL(
+        `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(target)}&travelmode=driving`,
+      );
+    } catch {
+      setRideNotice('Could not open a maps app for this ride.');
     }
   };
 
@@ -462,39 +616,95 @@ export default function PassengerDashboard() {
             </View>
             <View style={styles.fields}>
               <Text style={styles.label}>PICKUP</Text>
-              <TextInput
-                accessibilityLabel="Pickup location"
-                style={styles.input}
-                value={pickup}
-                onChangeText={(value) => {
-                  locationRequestId.current += 1;
-                  locationSubscription.current?.remove();
-                  locationSubscription.current = null;
-                  setLocationTracking(false);
-                  setLocationLoading(false);
-                  setPickup(value);
-                  setPickupCoordinates(null);
-                  setLocationMessage('');
-                  setBookingMessage('');
-                }}
-                placeholder="Enter a pickup point"
-                placeholderTextColor={colors.muted}
-                returnKeyType="next"
-              />
+              <View style={styles.searchRow}>
+                <TextInput
+                  accessibilityLabel="Pickup location"
+                  style={[styles.input, styles.searchInput]}
+                  value={pickup}
+                  onChangeText={(value) => {
+                    placeSearchRequestId.current += 1;
+                    setPlaceSearchBusy(false);
+                    locationRequestId.current += 1;
+                    locationSubscription.current?.remove();
+                    locationSubscription.current = null;
+                    setLocationTracking(false);
+                    setLocationLoading(false);
+                    setPickup(value);
+                    setPickupCoordinates(null);
+                    setPlaceResults([]);
+                    setPlaceSearchTarget(null);
+                    setPlaceSearchError('');
+                    setLocationMessage('');
+                    setBookingMessage('');
+                  }}
+                  onSubmitEditing={() => void searchAddress('pickup')}
+                  placeholder="Enter a pickup point"
+                  placeholderTextColor={colors.muted}
+                  returnKeyType="search"
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Search pickup places"
+                  style={[styles.searchButton, placeSearchBusy && styles.disabled]}
+                  onPress={() => void searchAddress('pickup')}
+                  disabled={placeSearchBusy}
+                >
+                  <MaterialCommunityIcons name="magnify" size={19} color={colors.green} />
+                </Pressable>
+              </View>
               <View style={styles.fieldDivider} />
               <Text style={styles.label}>DESTINATION</Text>
-              <TextInput
-                accessibilityLabel="Destination"
-                style={styles.input}
-                value={destination}
-                onChangeText={(value) => {
-                  setDestination(value);
-                  setBookingMessage('');
-                }}
-                placeholder="Where are you headed?"
-                placeholderTextColor={colors.muted}
-                returnKeyType="done"
-              />
+              <View style={styles.searchRow}>
+                <TextInput
+                  accessibilityLabel="Destination"
+                  style={[styles.input, styles.searchInput]}
+                  value={destination}
+                  onChangeText={(value) => {
+                    placeSearchRequestId.current += 1;
+                    setPlaceSearchBusy(false);
+                    setDestination(value);
+                    setDestinationCoordinates(null);
+                    setPlaceResults([]);
+                    setPlaceSearchTarget(null);
+                    setPlaceSearchError('');
+                    setBookingMessage('');
+                  }}
+                  onSubmitEditing={() => void searchAddress('destination')}
+                  placeholder="Where are you headed?"
+                  placeholderTextColor={colors.muted}
+                  returnKeyType="search"
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Search destination places"
+                  style={[styles.searchButton, placeSearchBusy && styles.disabled]}
+                  onPress={() => void searchAddress('destination')}
+                  disabled={placeSearchBusy}
+                >
+                  <MaterialCommunityIcons name="magnify" size={19} color={colors.green} />
+                </Pressable>
+              </View>
+              {(placeSearchTarget || placeSearchBusy || placeSearchError) && (
+                <View style={styles.placeSearchResults}>
+                  <Text style={styles.placeSearchTitle}>
+                    {placeSearchTarget === 'pickup' ? 'Pickup places' : 'Destination places'}
+                  </Text>
+                  {placeSearchBusy && <Text style={styles.placeSearchHint}>Searching nearby places…</Text>}
+                  {placeResults.map((place) => (
+                    <Pressable
+                      key={place.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Use ${place.label}`}
+                      style={styles.placeResult}
+                      onPress={() => selectPlace(place)}
+                    >
+                      <MaterialCommunityIcons name="map-marker-outline" size={17} color={colors.green} />
+                      <Text style={styles.placeResultText}>{place.label}</Text>
+                    </Pressable>
+                  ))}
+                  {!!placeSearchError && <Text accessibilityRole="alert" style={styles.placeSearchError}>{placeSearchError}</Text>}
+                </View>
+              )}
             </View>
           </View>
 
@@ -516,6 +726,20 @@ export default function PassengerDashboard() {
             </Text>
           </Pressable>
           {!!locationMessage && <Text accessibilityLiveRegion="polite" style={styles.noticeText}>{locationMessage}</Text>}
+
+          <View style={styles.locationSharingRow}>
+            <View style={styles.locationSharingCopy}>
+              <Text style={styles.locationSharingTitle}>Share my live location</Text>
+              <Text style={styles.locationSharingHint}>Visible to your assigned driver during the ride</Text>
+            </View>
+            <Switch
+              accessibilityLabel="Share live location with assigned driver"
+              value={shareLiveLocation}
+              onValueChange={setShareLiveLocation}
+              trackColor={{ false: '#CED8D2', true: '#8DD4AE' }}
+              thumbColor={shareLiveLocation ? colors.green : '#F6F7F6'}
+            />
+          </View>
 
           <View style={styles.passengerBar}>
             <View>
@@ -596,6 +820,26 @@ export default function PassengerDashboard() {
                 <Text style={styles.rideRouteText}>
                   {activeRide.pickup_location} → {activeRide.destination}
                 </Text>
+                <RideMap
+                  pickup={activeRide.pickup_coordinates
+                    ? { ...activeRide.pickup_coordinates, label: `Pickup: ${activeRide.pickup_location}` }
+                    : null}
+                  destination={activeRide.destination_coordinates
+                    ? { ...activeRide.destination_coordinates, label: `Destination: ${activeRide.destination}` }
+                    : null}
+                  driver={driverLocation ? { ...driverLocation, label: 'Driver' } : null}
+                  passenger={shareLiveLocation && passengerLocation
+                    ? { ...passengerLocation, label: 'Your live location' }
+                    : null}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  style={styles.directionsButton}
+                  onPress={() => void openRideDirections()}
+                >
+                  <MaterialCommunityIcons name="directions" size={18} color={colors.green} />
+                  <Text style={styles.directionsText}>Open route in Google Maps</Text>
+                </Pressable>
                 {assignedDriver && (
                   <View style={styles.assignedDriver}>
                     {assignedDriver.profile_photo_url ? (
@@ -630,7 +874,10 @@ export default function PassengerDashboard() {
                 {activeRide.fare_estimate !== null && activeRide.fare_estimate !== undefined && (
                   <Text style={styles.assignedDriverMeta}>Fare: ₹{activeRide.fare_estimate}</Text>
                 )}
-                {['completed', 'cancelled'].includes(activeRide.ride_status) && (
+                {activeRide.ride_status === 'no_driver_found' && (
+                  <Text style={styles.bookingError}>No nearby driver accepted the request within five minutes. You can try booking again.</Text>
+                )}
+                {['completed', 'cancelled', 'no_driver_found'].includes(activeRide.ride_status) && (
                   <Pressable accessibilityRole="button" onPress={() => void dismissRide()} style={styles.dismissRideButton}>
                     <Text style={styles.dismissRideText}>Dismiss ride</Text>
                   </Pressable>
@@ -650,7 +897,16 @@ export default function PassengerDashboard() {
         </View>
         <View style={styles.destinationGrid}>
           {destinations.map((place, index) => (
-            <Pressable key={place} accessibilityRole="button" style={styles.destination} onPress={() => setDestination(place)}>
+            <Pressable
+              key={place}
+              accessibilityRole="button"
+              style={styles.destination}
+              onPress={() => {
+                setDestination(place);
+                setDestinationCoordinates(null);
+                void searchAddress('destination', place);
+              }}
+            >
               <LinearGradient
                 colors={destinationColors[index % destinationColors.length]}
                 style={styles.destinationArt}
@@ -681,7 +937,11 @@ export default function PassengerDashboard() {
           </View>
           <Text style={styles.footerCopyright}>© 2026 RishiRide · Rishikesh</Text>
         </View>
-        {pickupCoordinates && <Text style={styles.locationPrivacy}>Your device location stays on this device; coordinates are not displayed.</Text>}
+        {pickupCoordinates && (
+          <Text style={styles.locationPrivacy}>
+            Pickup coordinates are shared with nearby drivers. Live trip location is shared only when you turn it on.
+          </Text>
+        )}
       </ScrollView>
     </View>
   );
@@ -753,11 +1013,24 @@ const styles = StyleSheet.create({
   fields: { flex: 1 },
   label: { color: colors.muted, fontSize: 9, fontWeight: '900', letterSpacing: 1 },
   input: { color: colors.text, fontSize: 14, fontWeight: '700', paddingVertical: 8, minHeight: 40 },
+  searchRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  searchInput: { flex: 1 },
+  searchButton: { width: 36, height: 36, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: '#E8F5EB' },
+  placeSearchResults: { borderWidth: 1, borderColor: colors.line, borderRadius: 8, padding: 8, marginTop: 4, backgroundColor: '#FAFCFA' },
+  placeSearchTitle: { color: colors.muted, fontSize: 9, fontWeight: '900', letterSpacing: 0.6, marginBottom: 3 },
+  placeSearchHint: { color: colors.muted, fontSize: 10, paddingVertical: 5 },
+  placeResult: { minHeight: 34, flexDirection: 'row', alignItems: 'center', gap: 7, borderTopWidth: 1, borderTopColor: colors.line, paddingVertical: 5 },
+  placeResultText: { color: colors.text, fontSize: 10, fontWeight: '700', flex: 1 },
+  placeSearchError: { color: '#A43D32', fontSize: 10, lineHeight: 14, paddingVertical: 4 },
   fieldDivider: { height: 1, backgroundColor: colors.line, marginVertical: 8 },
   gpsButton: { minHeight: 39, flexDirection: 'row', alignItems: 'center', gap: 8, borderTopWidth: 1, borderTopColor: colors.line, marginTop: 7, paddingTop: 10 },
   disabled: { opacity: 0.55 },
   gpsText: { color: colors.green, fontSize: 12, fontWeight: '800' },
   noticeText: { color: colors.amber, fontSize: 11, lineHeight: 16, marginTop: 6 },
+  locationSharingRow: { flexDirection: 'row', alignItems: 'center', gap: 12, borderTopWidth: 1, borderTopColor: colors.line, marginTop: 10, paddingTop: 10 },
+  locationSharingCopy: { flex: 1 },
+  locationSharingTitle: { color: colors.text, fontSize: 11, fontWeight: '800' },
+  locationSharingHint: { color: colors.muted, fontSize: 9, lineHeight: 13, marginTop: 3 },
   passengerBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderTopWidth: 1, borderTopColor: colors.line, marginTop: 11, paddingTop: 12 },
   passengerHint: { color: colors.text, fontSize: 12, fontWeight: '700', marginTop: 4 },
   stepper: { flexDirection: 'row', alignItems: 'center', gap: 12 },
@@ -784,6 +1057,8 @@ const styles = StyleSheet.create({
   rideTrackingPanel: { padding: 15, marginTop: 16, borderRadius: 13, borderWidth: 1, borderColor: colors.line, backgroundColor: '#FFFFFF' },
   rideTrackingHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
   rideRouteText: { color: colors.text, fontSize: 12, fontWeight: '700', marginTop: 12 },
+  directionsButton: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, minHeight: 38, borderRadius: 8, backgroundColor: '#E8F5EB', marginTop: 9 },
+  directionsText: { color: colors.green, fontSize: 10, fontWeight: '800' },
   assignedDriver: { flexDirection: 'row', alignItems: 'center', gap: 10, borderTopWidth: 1, borderTopColor: colors.line, marginTop: 12, paddingTop: 12 },
   driverPhoto: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#E5F6E9' },
   driverPhotoPlaceholder: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#E5F6E9', alignItems: 'center', justifyContent: 'center' },

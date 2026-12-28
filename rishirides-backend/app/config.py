@@ -8,6 +8,7 @@ MONGODB_URL = os.getenv("MONGODB_URL", "mongodb://127.0.0.1:27017")
 DATABASE_NAME = os.getenv("DATABASE_NAME", "rishirides")
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
 OTP_EXPIRE_MINUTES = int(os.getenv("OTP_EXPIRE_MINUTES", "5"))
+RIDE_REQUEST_TIMEOUT_SECONDS = int(os.getenv("RIDE_REQUEST_TIMEOUT_SECONDS", "300"))
 OTP_PROVIDER = os.getenv(
     "OTP_PROVIDER",
     "simulator" if ENVIRONMENT == "development" else "email-smtp",
@@ -24,6 +25,8 @@ if ENVIRONMENT != "development" and OTP_PROVIDER == "simulator":
     raise ValueError("Non-development environments require a real OTP delivery provider.")
 if OTP_PROVIDER not in ("simulator", "email-smtp"):
     raise ValueError("OTP_PROVIDER must be simulator or email-smtp.")
+if RIDE_REQUEST_TIMEOUT_SECONDS < 1:
+    raise ValueError("RIDE_REQUEST_TIMEOUT_SECONDS must be at least 1.")
 if OTP_PROVIDER == "email-smtp" and not all((SMTP_HOST, SMTP_USER, SMTP_PASSWORD, SMTP_FROM)):
     raise ValueError("Email OTP requires SMTP_HOST, SMTP_USER, SMTP_PASSWORD, and SMTP_FROM.")
 if ENVIRONMENT != "development" and len(OTP_HASH_SECRET) < 32:

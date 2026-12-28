@@ -11,7 +11,13 @@ export type RideRequest = {
       longitude: number;
     };
   };
-  destination: string;
+  destination: string | {
+    label: string;
+    coordinates?: {
+      latitude: number;
+      longitude: number;
+    };
+  };
   passengerCount: number;
 };
 

@@ -146,12 +146,42 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
                 return
             event_type = event.get("type")
             if event_type == "ride:location:subscribe":
-                driver = await users.find_one({"_id": ride.get("driver_id")}) if ride.get("driver_id") else None
+                other_user_id = ride.get("driver_id") if is_passenger else None
+                other_user = await users.find_one({"_id": other_user_id}) if other_user_id else None
+                updated_at = (
+                    other_user.get("location_updated_at")
+                    if is_passenger and other_user
+                    else active_ride.get("passenger_location_updated_at")
+                )
                 await websocket.send_json({
                     "type": "ride:location:updated",
                     "ride_id": ride_id,
-                    "location": driver.get("current_location") if driver else None,
-                    "updated_at": driver.get("location_updated_at") if driver else None,
+                    "role": "driver" if is_passenger else "passenger",
+                    "location": (
+                        other_user.get("current_location")
+                        if is_passenger and other_user
+                        else active_ride.get("passenger_location")
+                    ),
+                    "updated_at": updated_at.isoformat() if isinstance(updated_at, datetime) else updated_at,
+                })
+                continue
+            if event_type == "passenger:location:stop":
+                if not is_passenger:
+                    await websocket.close(code=1008)
+                    return
+                await rides.update_one(
+                    {"_id": ObjectId(ride_id)},
+                    {"$unset": {
+                        "passenger_location": "",
+                        "passenger_location_updated_at": "",
+                    }},
+                )
+                await ride_connections.broadcast(ride_id, {
+                    "type": "ride:location:updated",
+                    "ride_id": ride_id,
+                    "role": "passenger",
+                    "location": None,
+                    "updated_at": None,
                 })
                 continue
             expected_event = "driver:location:update" if is_driver else "passenger:location:update"
@@ -164,10 +194,19 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
                 await websocket.close(code=1008)
                 return
             updated_at = datetime.now(timezone.utc)
-            await users.update_one(
-                {"_id": user["_id"]},
-                {"$set": {"current_location": location.model_dump(), "location_updated_at": updated_at}},
-            )
+            if is_driver:
+                await users.update_one(
+                    {"_id": user["_id"]},
+                    {"$set": {"current_location": location.model_dump(), "location_updated_at": updated_at}},
+                )
+            else:
+                await rides.update_one(
+                    {"_id": ObjectId(ride_id)},
+                    {"$set": {
+                        "passenger_location": location.model_dump(),
+                        "passenger_location_updated_at": updated_at,
+                    }},
+                )
             await ride_connections.broadcast(ride_id, {
                 "type": "ride:location:updated",
                 "ride_id": ride_id,

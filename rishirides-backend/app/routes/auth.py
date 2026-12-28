@@ -294,12 +294,12 @@ async def login(data: LoginRequest):
     email = str(data.email).strip().lower()
 
     user = await users.find_one({
+        "role": role,
         "$or": [{"email": email}, {"mobile": mobile}]
     })
 
     if (
         not user
-        or user.get("role") != role
         or not user.get("passwordHash")
         or not password_hash.verify(data.password, user["passwordHash"])
         or not user.get("isActive", True)
