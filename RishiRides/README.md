@@ -12,7 +12,7 @@ source venv/bin/activate
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The Python backend reads its MongoDB connection from `MONGODB_URL` and database name from `DATABASE_NAME` in its local environment. Keep database credentials out of app variables. The passenger app defaults to `http://localhost:8000` on web and `http://10.0.2.2:8000` on an Android emulator. On a physical phone, set `EXPO_PUBLIC_API_URL` to the computer's LAN address, such as `http://192.168.0.122:8000`.
+The Python backend reads its MongoDB connection from `MONGODB_URL` and database name from `DATABASE_NAME` in its local environment. Keep database credentials out of app variables. The passenger app defaults to `http://localhost:8000` on web and `http://10.0.2.2:8000` on an Android emulator. On a physical phone, set `EXPO_PUBLIC_API_URL` to the computer's current LAN address (for example, `http://<computer-LAN-IP>:8000`) and restart Expo after changing it.
 
 Passenger signup and login use the FastAPI OTP endpoints. Passwords are hashed, OTP challenges expire, and verified sessions issue short-lived HS256 JWT bearer access tokens plus rotating refresh tokens. Set a stable `JWT_SECRET` (at least 32 characters) for deployments; development may use a process-local generated secret. Development can use the configured OTP simulator; production must use a real delivery provider, TLS-enabled MongoDB, and HTTPS.
 
@@ -20,7 +20,7 @@ The backend exposes `/docs` for the live OpenAPI contract. Payments and refunds,
 
 ## Connecting the passenger and driver apps
 
-The passenger and driver screens in this project use the same FastAPI backend and MongoDB `rishirides` database. Configure `EXPO_PUBLIC_API_URL` to the backend origin only, without `/api`; API clients append that prefix. For a physical phone, use the development computer's LAN IP, for example `http://192.168.0.101:8000`. Android emulators use `http://10.0.2.2:8000`; web and iOS simulators can use `http://localhost:8000`.
+The passenger and driver screens in this project use the same FastAPI backend and MongoDB `rishirides` database. Configure `EXPO_PUBLIC_API_URL` to the backend origin only, without `/api`; API clients append that prefix. Use the development computer's current LAN IP on a physical phone, `http://10.0.2.2:8000` on Android emulators, and `http://localhost:8000` on web and iOS simulators.
 
 The shared ride flow is:
 
