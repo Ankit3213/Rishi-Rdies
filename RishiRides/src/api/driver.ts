@@ -14,8 +14,6 @@ export type DriverProfile = {
 
 export type RideStatus =
   | 'accepted'
-  | 'driver_arriving'
-  | 'driver_arrived'
   | 'in_progress'
   | 'completed'
   | 'cancelled';
@@ -34,7 +32,6 @@ async function driverRequest<T>(
     } | null;
     throw new Error(body?.detail || body?.error?.message || 'The driver request could not be completed.');
   }
-
   if (response.status === 204) return null as T;
   return response.json() as Promise<T>;
 }
@@ -57,8 +54,8 @@ export function updateDriverLocation(
   token: string,
   location: RideCoordinates,
 ): Promise<null> {
-  return driverRequest(token, '/api/drivers/me/location', {
-    method: 'PATCH',
+  return driverRequest(token, '/api/drivers/location', {
+    method: 'POST',
     body: JSON.stringify(location),
   });
 }
@@ -88,21 +85,15 @@ export function updateRideStatus(
   rideId: string,
   rideStatus: Exclude<RideStatus, 'accepted'>,
 ): Promise<PassengerRide> {
+  if (rideStatus === 'in_progress' || rideStatus === 'completed') {
+    return driverRequest(
+      token,
+      `/api/rides/${encodeURIComponent(rideId)}/${rideStatus === 'in_progress' ? 'start' : 'complete'}`,
+      { method: 'POST' },
+    );
+  }
   return driverRequest(token, `/api/rides/${encodeURIComponent(rideId)}/status`, {
     method: 'PATCH',
     body: JSON.stringify({ ride_status: rideStatus }),
   });
-}
-
-export type DriverEarnings = {
-  total_earnings: number;
-  today_earnings: number;
-  weekly_earnings: number;
-  monthly_earnings: number;
-  completed_rides: number;
-  currency: string;
-};
-
-export function getDriverEarnings(token: string): Promise<DriverEarnings> {
-  return driverRequest(token, '/api/drivers/me/earnings');
 }

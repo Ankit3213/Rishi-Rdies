@@ -23,7 +23,7 @@ export type RideRequest = {
 
 export type CreatedRide = {
   _id: string;
-  status: 'requested';
+  status: 'searching';
 };
 
 export type PassengerRide = {
@@ -39,6 +39,8 @@ export type PassengerRide = {
   passenger_name?: string | null;
   vehicle_type?: string | null;
   fare_estimate?: number | null;
+  pickup_distance_km?: number | null;
+  pickup_eta_minutes?: number | null;
   payment_method?: string;
 };
 
@@ -59,7 +61,7 @@ export type AssignedDriver = {
 };
 
 async function postRide(token: string, ride: RideRequest): Promise<Response> {
-  return fetch(`${API_BASE_URL}/api/rides`, {
+  return fetch(`${API_BASE_URL}/api/rides/request`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -99,13 +101,13 @@ export async function requestRide(token: string, ride: RideRequest): Promise<Cre
     throw new Error(body?.error?.message || body?.detail || 'The ride request could not be completed.');
   }
 
-  const body = await response.json() as { ride?: Partial<CreatedRide> & { id?: string; ride_status?: string }; id?: string; _id?: string; status?: string; ride_status?: string };
-  const rideId = body.ride?.id || body.ride?._id || body.id || body._id;
+  const body = await response.json() as { ride?: Partial<CreatedRide> & { id?: string; ride_id?: string; ride_status?: string }; id?: string; _id?: string; ride_id?: string; status?: string; ride_status?: string };
+  const rideId = body.ride?.ride_id || body.ride?.id || body.ride?._id || body.ride_id || body.id || body._id;
   const rideStatus = body.ride?.ride_status || body.ride?.status || body.ride_status || body.status;
-  if (!rideId || (rideStatus && rideStatus !== 'requested')) {
+  if (!rideId || (rideStatus && !['searching', 'requested'].includes(rideStatus))) {
     throw new Error('The ride service returned an invalid response.');
   }
-  return { _id: rideId, status: 'requested' };
+  return { _id: rideId, status: 'searching' };
 }
 
 async function passengerRideRequest<T>(

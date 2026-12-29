@@ -15,28 +15,22 @@ import {
   acceptRide,
   getActiveDriverRides,
   getAvailableRides,
-  getDriverEarnings,
   getDriverProfile,
   rejectRide,
   setDriverAvailability,
   updateDriverLocation,
   updateRideStatus,
-  type DriverEarnings,
   type DriverProfile,
   type RideStatus,
 } from '../../../api/driver';
 import type { PassengerRide, RideCoordinates } from '../../../api/rides';
 import { connectDriverOffers, connectRideUpdates } from '../../../api/realtime';
 
-const activeStatuses = new Set(['accepted', 'driver_arriving', 'driver_arrived', 'in_progress']);
+const activeStatuses = new Set(['accepted', 'in_progress']);
 
 function nextRideStatus(status: string): Exclude<RideStatus, 'accepted'> | null {
   switch (status) {
     case 'accepted':
-      return 'driver_arriving';
-    case 'driver_arriving':
-      return 'driver_arrived';
-    case 'driver_arrived':
       return 'in_progress';
     case 'in_progress':
       return 'completed';
@@ -58,7 +52,6 @@ export default function DriverDashboard() {
   const [availableRides, setAvailableRides] = useState<PassengerRide[]>([]);
   const [activeRide, setActiveRide] = useState<PassengerRide | null>(null);
   const [location, setLocation] = useState<RideCoordinates | null>(null);
-  const [earnings, setEarnings] = useState<DriverEarnings | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [busyRideId, setBusyRideId] = useState('');
   const [notice, setNotice] = useState('');
@@ -77,17 +70,15 @@ export default function DriverDashboard() {
         }
 
         const authToken = values.authToken;
-        const [driver, activeRides, driverEarnings] = await Promise.all([
+        const [driver, activeRides] = await Promise.all([
           getDriverProfile(authToken),
           getActiveDriverRides(authToken),
-          getDriverEarnings(authToken),
         ]);
         if (!active) return;
         setToken(authToken);
         setProfile(driver);
         setOnline(driver.availability_status === 'online');
         setActiveRide(activeRides[0] ?? null);
-        setEarnings(driverEarnings);
         setAuthReady(true);
       })
       .catch((error: unknown) => {
@@ -314,9 +305,6 @@ export default function DriverDashboard() {
     try {
       const updated = await updateRideStatus(token, activeRide.id, next);
       setActiveRide(updated);
-      if (next === 'completed') {
-        setEarnings(await getDriverEarnings(token));
-      }
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not update ride status.');
     } finally {
@@ -384,17 +372,6 @@ export default function DriverDashboard() {
           </View>
         </View>
 
-        {earnings && (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Earnings</Text>
-            <View style={styles.earningsRow}>
-              <Text style={styles.earningsAmount}>{earnings.currency} {earnings.total_earnings.toFixed(2)}</Text>
-              <Text style={styles.muted}>{earnings.completed_rides} completed rides</Text>
-            </View>
-            <Text style={styles.muted}>Today: {earnings.currency} {earnings.today_earnings.toFixed(2)}</Text>
-          </View>
-        )}
-
         {activeRide && activeStatuses.has(activeRide.ride_status) ? (
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>Current ride</Text>
@@ -408,6 +385,9 @@ export default function DriverDashboard() {
                 Your live location: {location.latitude.toFixed(5)}, {location.longitude.toFixed(5)}
               </Text>
             )}
+            {activeRide.ride_status === 'accepted' && (
+              <Text style={styles.muted}>Navigate to pickup before starting the ride.</Text>
+            )}
             {nextRideStatus(activeRide.ride_status) && (
               <Pressable
                 accessibilityRole="button"
@@ -416,7 +396,11 @@ export default function DriverDashboard() {
                 disabled={busyRideId === activeRide.id}
               >
                 <Text style={styles.primaryButtonText}>
-                  {busyRideId === activeRide.id ? 'Updating…' : `Mark ${readableStatus(nextRideStatus(activeRide.ride_status) ?? '')}`}
+                  {busyRideId === activeRide.id
+                    ? 'Updating…'
+                    : activeRide.ride_status === 'accepted'
+                      ? 'Pick Up Passenger / Start Ride'
+                      : 'End Ride'}
                 </Text>
               </Pressable>
             )}
@@ -435,6 +419,11 @@ export default function DriverDashboard() {
                 <Text style={styles.routeLabel}>DESTINATION</Text>
                 <Text style={styles.routeValue}>{ride.destination}</Text>
                 <Text style={styles.muted}>{ride.passenger_count} passenger(s)</Text>
+                {typeof ride.pickup_distance_km === 'number' && (
+                  <Text style={styles.muted}>
+                    {ride.pickup_distance_km.toFixed(1)} km away · approx. {ride.pickup_eta_minutes ?? 1} min to pickup
+                  </Text>
+                )}
                 <View style={styles.actions}>
                   <Pressable
                     accessibilityRole="button"

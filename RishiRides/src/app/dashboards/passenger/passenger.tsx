@@ -47,9 +47,8 @@ const destinations = [
 ];
 
 const activeRideStatuses = new Set([
+  'searching',
   'accepted',
-  'driver_arriving',
-  'driver_arrived',
   'in_progress',
 ]);
 
@@ -274,6 +273,9 @@ export default function PassengerDashboard() {
           }
           if (event.type === 'ride:accepted') {
             setActiveRide((current) => current ? { ...current, ride_status: 'accepted' } : current);
+            void getAssignedDriver(token, activeRideId).then(setAssignedDriver).catch((error: unknown) => {
+              if (active) setRideNotice(error instanceof Error ? error.message : 'Could not load the assigned driver.');
+            });
           }
           const rideStatus = event.ride_status;
           if (typeof rideStatus === 'string') {
@@ -804,7 +806,7 @@ export default function PassengerDashboard() {
                   {activeRide ? activeRide.ride_status.replace(/_/g, ' ') : 'Connecting…'}
                 </Text>
               </View>
-              {activeRide && ['requested', 'accepted', 'driver_arriving', 'driver_arrived'].includes(activeRide.ride_status) && (
+              {activeRide && ['searching', 'requested', 'accepted', 'driver_arriving', 'driver_arrived'].includes(activeRide.ride_status) && (
                 <Pressable
                   accessibilityRole="button"
                   style={[styles.cancelRideButton, rideActionBusy && styles.disabled]}
@@ -870,9 +872,6 @@ export default function PassengerDashboard() {
                   <Text style={styles.locationNotice}>
                     Driver location: {driverLocation.latitude.toFixed(5)}, {driverLocation.longitude.toFixed(5)}
                   </Text>
-                )}
-                {activeRide.fare_estimate !== null && activeRide.fare_estimate !== undefined && (
-                  <Text style={styles.assignedDriverMeta}>Fare: ₹{activeRide.fare_estimate}</Text>
                 )}
                 {activeRide.ride_status === 'no_driver_found' && (
                   <Text style={styles.bookingError}>No nearby driver accepted the request within five minutes. You can try booking again.</Text>

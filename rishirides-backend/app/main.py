@@ -113,7 +113,7 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
         user = await user_for_token(token) if isinstance(token, str) else None
         ride = await rides.find_one({
             "_id": ObjectId(ride_id),
-            "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+            "ride_status": {"$in": ["searching", "requested", "accepted", "driver_arriving", "driver_arrived", "in_progress"]},
         })
         if not user or not ride:
             await websocket.close(code=1008)
@@ -137,7 +137,7 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
                 return
             active_ride = await rides.find_one({
                 "_id": ObjectId(ride_id),
-                "ride_status": {"$in": ["accepted", "driver_arriving", "driver_arrived", "in_progress"]},
+                "ride_status": {"$in": ["searching", "requested", "accepted", "driver_arriving", "driver_arrived", "in_progress"]},
                 "driver_id": ride.get("driver_id"),
                 "passenger_id": ride.get("passenger_id"),
             })

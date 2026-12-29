@@ -1,10 +1,11 @@
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timezone
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, EmailStr, Field
 from pymongo import ReturnDocument
 
-from app.database import db, rides, users
+from app.database import rides, users
 from app.services.auth import current_driver, current_passenger, driver_profile_status, require_approved_driver
 from app.routes.rides import serialize_ride
 from app.services.ride_connections import ride_connections
@@ -148,143 +149,62 @@ async def get_driver_stats(driver=Depends(current_driver)):
         "ride_status": "completed",
         "completed_at": {"$gte": today_start},
     })
-    fare_summary = await rides.aggregate([
-        {
-            "$match": {
-                **driver_rides,
-                "ride_status": "completed",
-                "completed_at": {"$gte": today_start},
-            }
-        },
-        {"$group": {"_id": None, "fare": {"$sum": {"$ifNull": ["$fare_estimate", 0]}}}},
-    ]).to_list(length=1)
     return {
         "completed_rides": completed_count,
         "cancelled_rides": cancelled_count,
         "today_completed_rides": today_completed_count,
-        "today_fare_estimate": fare_summary[0]["fare"] if fare_summary else 0,
     }
 
 
-async def _earning_summary(driver, start=None):
-    match = {
-        "driver_id": driver["_id"],
-        "ride_status": "completed",
-        "driver_earning": {"$gt": 0},
-    }
-    if start:
-        match["completed_at"] = {"$gte": start}
-    result = await rides.aggregate([
-        {"$match": match},
-        {"$group": {
-            "_id": None,
-            "earnings": {"$sum": "$driver_earning"},
-            "completed_rides": {"$sum": 1},
-        }},
-    ]).to_list(length=1)
-    summary = result[0] if result else {}
-    return {
-        "driver_id": str(driver["_id"]),
-        "earnings": summary.get("earnings", 0),
-        "completed_rides": summary.get("completed_rides", 0),
-        "currency": "INR",
-    }
+def _pricing_unavailable():
+    raise HTTPException(
+        status_code=503,
+        detail="Fares and driver earnings are unavailable until official pricing rules are configured.",
+    )
 
 
 @router.get("/me/earnings")
 async def get_total_earnings(driver=Depends(current_driver)):
-    today_start = datetime.combine(datetime.now(timezone.utc).date(), time.min, tzinfo=timezone.utc)
-    total = await _earning_summary(driver)
-    today = await _earning_summary(driver, today_start)
-    weekly = await _earning_summary(driver, datetime.now(timezone.utc) - timedelta(days=7))
-    monthly = await _earning_summary(driver, datetime.now(timezone.utc) - timedelta(days=30))
-    return {
-        "driver_id": str(driver["_id"]),
-        "total_earnings": total["earnings"],
-        "today_earnings": today["earnings"],
-        "weekly_earnings": weekly["earnings"],
-        "monthly_earnings": monthly["earnings"],
-        "completed_rides": total["completed_rides"],
-        "currency": "INR",
-    }
+    _pricing_unavailable()
 
 
 @router.get("/me/earnings/today")
 async def get_today_earnings(driver=Depends(current_driver)):
-    start = datetime.combine(datetime.now(timezone.utc).date(), time.min, tzinfo=timezone.utc)
-    return await _earning_summary(driver, start)
+    _pricing_unavailable()
 
 
 @router.get("/me/earnings/weekly")
 async def get_weekly_earnings(driver=Depends(current_driver)):
-    return await _earning_summary(driver, datetime.now(timezone.utc) - timedelta(days=7))
+    _pricing_unavailable()
 
 
 @router.get("/me/earnings/monthly")
 async def get_monthly_earnings(driver=Depends(current_driver)):
-    return await _earning_summary(driver, datetime.now(timezone.utc) - timedelta(days=30))
+    _pricing_unavailable()
 
 
 @router.get("/me/transactions")
 async def get_driver_transactions(driver=Depends(current_driver)):
-    cursor = rides.find({
-        "driver_id": driver["_id"],
-        "ride_status": "completed",
-        "driver_earning": {"$gt": 0},
-    }).sort("completed_at", -1).limit(100)
-    return [{
-        "ride_id": str(ride["_id"]),
-        "amount": ride["driver_earning"],
-        "currency": "INR",
-        "completed_at": ride.get("completed_at"),
-    } async for ride in cursor]
+    _pricing_unavailable()
 
 
 @router.get("/me/wallet")
 async def get_driver_wallet(driver=Depends(current_driver)):
-    earned = await _earning_summary(driver)
-    withdrawals = await db.withdrawals.aggregate([
-        {"$match": {"driver_id": str(driver["_id"]), "status": {"$in": ["pending", "approved"]}}},
-        {"$group": {"_id": None, "reserved": {"$sum": "$amount"}}},
-    ]).to_list(length=1)
-    reserved = withdrawals[0]["reserved"] if withdrawals else 0
-    return {
-        "balance": max(0, earned["earnings"] - reserved),
-        "total_earnings": earned["earnings"],
-        "currency": "INR",
-    }
+    _pricing_unavailable()
 
 
 @router.post("/me/withdraw")
 async def request_withdrawal(data: WithdrawalRequest, driver=Depends(current_driver)):
-    require_approved_driver(driver)
-    wallet = await get_driver_wallet(driver)
-    if data.amount > wallet["balance"]:
-        raise HTTPException(status_code=409, detail="Withdrawal amount exceeds the available balance.")
-    withdrawal = {
-        "driver_id": str(driver["_id"]),
-        "amount": data.amount,
-        "currency": "INR",
-        "status": "pending",
-        "created_at": datetime.now(timezone.utc),
-    }
-    result = await db.withdrawals.insert_one(withdrawal)
-    return {"id": str(result.inserted_id), **withdrawal}
+    _pricing_unavailable()
 
 
 @router.get("/me/withdrawals")
 async def get_driver_withdrawals(driver=Depends(current_driver)):
-    cursor = db.withdrawals.find({"driver_id": str(driver["_id"])}).sort("created_at", -1).limit(100)
-    return [{
-        "id": str(item["_id"]),
-        "amount": item["amount"],
-        "currency": item.get("currency", "INR"),
-        "status": item["status"],
-        "created_at": item["created_at"],
-    } async for item in cursor]
+    _pricing_unavailable()
 
 
 @router.patch("/me/location")
+@router.post("/location")
 async def update_location(data: DriverLocation, driver=Depends(current_driver)):
     updated_at = datetime.now(timezone.utc)
     await users.update_one(

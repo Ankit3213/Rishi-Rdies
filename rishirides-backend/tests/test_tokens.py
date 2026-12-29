@@ -25,9 +25,11 @@ class JwtTests(unittest.TestCase):
             60,
             "session-2",
         )
+        signing_input, signature = token.rsplit(".", 1)
+        tampered_signature = ("A" if signature[0] != "A" else "B") + signature[1:]
 
         with self.assertRaises(HTTPException):
-            decode_token(f"{token[:-1]}x", "access")
+            decode_token(f"{signing_input}.{tampered_signature}", "access")
 
 
 if __name__ == "__main__":

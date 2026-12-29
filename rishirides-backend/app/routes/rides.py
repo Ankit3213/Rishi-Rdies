@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import math
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
@@ -9,7 +10,7 @@ from app.config import RIDE_REQUEST_TIMEOUT_SECONDS
 from app.database import rides, users
 from app.services.auth import current_driver, current_passenger, current_user, require_approved_driver
 from app.services.driver_offers import driver_offer_connections
-from app.services.geography import distance_km
+from app.services.geography import distance_km, ride_search_radius_km
 from app.services.notification_service import create_notification
 from app.services.ride_connections import ride_connections
 
@@ -110,49 +111,51 @@ class RideRequest(BaseModel):
 class RideStatusUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    ride_status: str = Field(pattern=r"^(driver_arriving|driver_arrived|in_progress|completed|cancelled)$")
+    ride_status: str = Field(pattern=r"^(completed|cancelled)$")
 
 
 def can_transition(previous: str, next_status: str) -> bool:
     return (previous, next_status) in {
-        ("accepted", "driver_arriving"),
-        ("driver_arriving", "driver_arrived"),
-        ("driver_arrived", "in_progress"),
         ("in_progress", "completed"),
         ("accepted", "cancelled"),
-        ("driver_arriving", "cancelled"),
-        ("driver_arrived", "cancelled"),
         ("in_progress", "cancelled"),
     }
+
+
+def can_start_ride(status: str) -> bool:
+    return status in ("accepted", "driver_arriving", "driver_arrived")
 
 
 def _iso(value):
     return value.isoformat() if isinstance(value, datetime) else None
 
 
-def serialize_ride(ride: dict) -> dict:
+def serialize_ride(ride: dict, include_passenger_details: bool = True) -> dict:
     ride_id = str(ride["_id"])
-    status = ride.get("ride_status", "requested")
+    status = ride.get("ride_status", "searching")
+    status = {
+        "requested": "searching",
+        "driver_arriving": "accepted",
+        "driver_arrived": "accepted",
+    }.get(status, status)
     driver_id = ride.get("driver_id")
     pickup_location = ride.get("pickup_location")
     if not pickup_location:
         pickup_location = (ride.get("pickup") or {}).get("label", "")
 
-    return {
+    serialized = {
         "id": ride_id,
         "_id": ride_id,
+        "ride_id": ride_id,
         "pickup_location": pickup_location,
         "pickup_coordinates": ride.get("pickup_coordinates")
         or (ride.get("pickup") or {}).get("coordinates"),
         "destination": ride.get("destination", ""),
         "destination_coordinates": ride.get("destination_coordinates"),
-        "fare_estimate": ride.get("fare_estimate"),
+        "fare_estimate": None,
         "ride_status": status,
         "status": status,
         "driver_id": str(driver_id) if driver_id else None,
-        "passenger_id": str(ride.get("passenger_id")) if ride.get("passenger_id") else None,
-        "passenger_name": ride.get("passenger_name"),
-        "passenger_mobile": ride.get("passenger_mobile"),
         "passenger_count": ride.get("passenger_count"),
         "vehicle_type": ride.get("vehicle_type"),
         "payment_method": ride.get("payment_method", "cash"),
@@ -163,6 +166,13 @@ def serialize_ride(ride: dict) -> dict:
         "completed_at": _iso(ride.get("completed_at")),
         "expires_at": _iso(ride.get("expires_at")),
     }
+    if include_passenger_details:
+        serialized.update({
+            "passenger_id": str(ride.get("passenger_id")) if ride.get("passenger_id") else None,
+            "passenger_name": ride.get("passenger_name"),
+            "passenger_mobile": ride.get("passenger_mobile"),
+        })
+    return serialized
 
 
 def _ride_id(value: str) -> ObjectId:
@@ -173,7 +183,7 @@ def _ride_id(value: str) -> ObjectId:
 
 async def _expire_requested_ride(ride: dict) -> dict:
     expires_at = ride.get("expires_at")
-    if ride.get("ride_status") != "requested" or not isinstance(expires_at, datetime):
+    if ride.get("ride_status") not in ("searching", "requested") or not isinstance(expires_at, datetime):
         return ride
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
@@ -184,7 +194,7 @@ async def _expire_requested_ride(ride: dict) -> dict:
     updated = await rides.find_one_and_update(
         {
             "_id": ride["_id"],
-            "ride_status": "requested",
+            "ride_status": {"$in": ["searching", "requested"]},
             "expires_at": {"$lte": now},
         },
         {"$set": {
@@ -212,6 +222,7 @@ async def _expire_requested_ride(ride: dict) -> dict:
 
 
 @router.post("")
+@router.post("/request")
 async def create_ride(data: RideRequest, passenger=Depends(current_passenger)):
     requested_at = datetime.now(timezone.utc)
     destination_label = data.destination.label.strip() if isinstance(data.destination, Destination) else data.destination.strip()
@@ -228,7 +239,7 @@ async def create_ride(data: RideRequest, passenger=Depends(current_passenger)):
         "vehicle_type": data.vehicle_type or ("E-rickshaw" if data.passenger_count <= 3 else "CNG auto-rickshaw"),
         "payment_method": data.payment_method,
         "fare_estimate": None,
-        "ride_status": "requested",
+        "ride_status": "searching",
         "driver_id": None,
         "requested_at": requested_at,
         "expires_at": requested_at + timedelta(seconds=RIDE_REQUEST_TIMEOUT_SECONDS),
@@ -259,7 +270,7 @@ async def cancel_ride(ride_id: str, passenger=Depends(current_passenger)):
         {
             "_id": _ride_id(ride_id),
             "passenger_id": passenger["_id"],
-            "ride_status": {"$in": ["requested", "accepted", "driver_arriving", "driver_arrived"]},
+            "ride_status": {"$in": ["searching", "requested", "accepted", "driver_arriving", "driver_arrived"]},
         },
         {"$set": {
             "ride_status": "cancelled",
@@ -300,7 +311,7 @@ async def reject_ride(ride_id: str, driver=Depends(current_driver)):
     updated = await rides.find_one_and_update(
         {
             "_id": _ride_id(ride_id),
-            "ride_status": "requested",
+            "ride_status": {"$in": ["searching", "requested"]},
             "driver_id": None,
             "rejected_by": {"$ne": driver["_id"]},
         },
@@ -327,23 +338,28 @@ async def available_rides(driver=Depends(current_driver)):
         return []
     if driver.get("active_ride_id") or not driver.get("current_location"):
         return []
+    now = datetime.now(timezone.utc)
     expired_requests = rides.find({
-        "ride_status": "requested",
-        "expires_at": {"$lte": datetime.now(timezone.utc)},
+        "ride_status": {"$in": ["searching", "requested"]},
+        "expires_at": {"$lte": now},
     })
     async for ride in expired_requests:
         await _expire_requested_ride(ride)
     cursor = rides.find({
-        "ride_status": "requested",
+        "ride_status": {"$in": ["searching", "requested"]},
         "driver_id": None,
         "rejected_by": {"$ne": driver["_id"]},
         "pickup_coordinates": {"$ne": None},
-        "expires_at": {"$gt": datetime.now(timezone.utc)},
+        "expires_at": {"$gt": now},
     }).sort("requested_at", 1).limit(100)
     available = []
     async for ride in cursor:
-        if distance_km(ride["pickup_coordinates"], driver["current_location"]) <= 10:
-            available.append(serialize_ride(ride))
+        distance = distance_km(ride["pickup_coordinates"], driver["current_location"])
+        if distance <= ride_search_radius_km(ride.get("requested_at") or ride.get("createdAt"), now):
+            available_ride = serialize_ride(ride, include_passenger_details=False)
+            available_ride["pickup_distance_km"] = round(distance, 1)
+            available_ride["pickup_eta_minutes"] = max(1, math.ceil(distance / 20 * 60))
+            available.append(available_ride)
             if len(available) == 50:
                 break
     return available
@@ -392,7 +408,7 @@ async def accept_ride(ride_id: str, driver=Depends(current_driver)):
         raise HTTPException(status_code=409, detail="You already have an active ride or are unavailable.")
 
     updated = await rides.find_one_and_update(
-        {"_id": object_id, "ride_status": "requested", "driver_id": None},
+        {"_id": object_id, "ride_status": {"$in": ["searching", "requested"]}, "driver_id": None},
         {
             "$set": {
                 "ride_status": "accepted",
@@ -413,6 +429,12 @@ async def accept_ride(ride_id: str, driver=Depends(current_driver)):
         "type": "ride:accepted",
         "ride_id": str(updated["_id"]),
         "driver_id": str(driver["_id"]),
+        "driver": {
+            "id": str(driver["_id"]),
+            "name": driver.get("full_name") or driver.get("name", ""),
+            "vehicle_type": driver.get("vehicle_type"),
+            "vehicle_number": driver.get("vehicle_number"),
+        },
     })
     await create_notification(
         updated["passenger_id"],
@@ -457,6 +479,47 @@ async def complete_ride(ride_id: str, driver=Depends(current_driver)):
         RideStatusUpdate(ride_status="completed"),
         driver,
     )
+
+
+@router.post("/{ride_id}/start")
+async def start_ride(ride_id: str, driver=Depends(current_driver)):
+    require_approved_driver(driver)
+    current = await rides.find_one({"_id": _ride_id(ride_id), "driver_id": driver["_id"]})
+    if not current:
+        raise HTTPException(status_code=404, detail="The ride was not found or is not assigned to you.")
+    if not can_start_ride(current.get("ride_status", "")):
+        raise HTTPException(status_code=409, detail="Only an accepted ride can be started.")
+
+    started_at = datetime.now(timezone.utc)
+    updated = await rides.find_one_and_update(
+        {
+            "_id": current["_id"],
+            "driver_id": driver["_id"],
+            "ride_status": current["ride_status"],
+        },
+        {"$set": {
+            "ride_status": "in_progress",
+            "started_at": started_at,
+            "updated_at": started_at,
+        }},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(status_code=409, detail="The ride status changed. Refresh and try again.")
+
+    await create_notification(
+        updated["passenger_id"],
+        f"{updated['_id']}:in_progress:passenger",
+        "Ride started",
+        "Your driver has started the ride.",
+    )
+    await ride_connections.broadcast(str(updated["_id"]), {
+        "type": "ride:started",
+        "ride_id": str(updated["_id"]),
+        "ride_status": "in_progress",
+        "started_at": started_at.isoformat(),
+    })
+    return serialize_ride(updated)
 
 
 @router.get("/{ride_id}/location")
@@ -526,8 +589,6 @@ async def update_ride_status(
             "$set": {
                 "ride_status": data.ride_status,
                 "updated_at": now,
-                **({"driver_arrived_at": now} if data.ride_status == "driver_arrived" else {}),
-                **({"started_at": now} if data.ride_status == "in_progress" else {}),
                 **({"completed_at": now} if data.ride_status == "completed" else {}),
                 **({"cancelled_at": now} if data.ride_status == "cancelled" else {}),
             }
@@ -553,10 +614,6 @@ async def update_ride_status(
     )
     if data.ride_status == "cancelled":
         event_type = "ride:cancelled"
-    elif data.ride_status == "driver_arrived":
-        event_type = "ride:arrived"
-    elif data.ride_status == "in_progress":
-        event_type = "ride:started"
     elif data.ride_status == "completed":
         event_type = "ride:completed"
     else:

@@ -3,7 +3,7 @@ from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
 from app.database import rides, users
-from app.services.geography import distance_km
+from app.services.geography import distance_km, ride_search_radius_km
 from app.services.notification_service import create_notification
 
 
@@ -22,7 +22,7 @@ class DriverOfferConnections:
             return
         ride = await rides.find_one({"_id": ObjectId(ride_id)})
         pickup = ride.get("pickup_coordinates") if ride else None
-        if not pickup:
+        if not pickup or ride.get("ride_status") not in ("searching", "requested"):
             return
         driver_ids = list(self._connections.values())
         drivers = users.find({
@@ -49,7 +49,8 @@ class DriverOfferConnections:
             driver["_id"]
             async for driver in drivers
             if driver.get("current_location")
-            and distance_km(pickup, driver["current_location"]) <= 10
+            and distance_km(pickup, driver["current_location"])
+            <= ride_search_radius_km(ride.get("requested_at") or ride.get("createdAt"))
         }
         message = {"type": "ride:request:new", "ride_id": ride_id}
         for websocket, driver_id in tuple(self._connections.items()):
