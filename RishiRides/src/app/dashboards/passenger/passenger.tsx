@@ -706,6 +706,11 @@ export default function PassengerDashboard() {
                   <MaterialCommunityIcons name="magnify" size={19} color={colors.green} />
                 </Pressable>
               </View>
+              {!destinationCoordinates && (
+                <Text accessibilityLiveRegion="polite" style={styles.placeSearchHint}>
+                  Search and select a destination within Rishikesh to set its map coordinates.
+                </Text>
+              )}
               {(placeSearchTarget || placeSearchBusy || placeSearchError) && (
                 <View style={styles.placeSearchResults}>
                   <Text style={styles.placeSearchTitle}>
@@ -785,7 +790,19 @@ export default function PassengerDashboard() {
             <Text style={styles.capacityText}>{passengerCount <= 3 ? 'UP TO 3' : '4+ PASSENGERS'}</Text>
           </View>
 
-          <Pressable accessibilityRole="button" accessibilityState={{ busy: bookingSubmitting, disabled: bookingSubmitting }} style={[styles.bookButton, bookingSubmitting && styles.disabled]} onPress={submitBooking} disabled={bookingSubmitting}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{
+              busy: bookingSubmitting,
+              disabled: bookingSubmitting || !pickupCoordinates || !destinationCoordinates,
+            }}
+            style={[
+              styles.bookButton,
+              (bookingSubmitting || !pickupCoordinates || !destinationCoordinates) && styles.disabled,
+            ]}
+            onPress={submitBooking}
+            disabled={bookingSubmitting || !pickupCoordinates || !destinationCoordinates}
+          >
             <Text style={styles.bookButtonText}>{bookingSubmitting ? 'Sending request…' : 'Book Ride'}</Text>
             <MaterialCommunityIcons name="arrow-right" size={20} color="#FFFFFF" />
           </Pressable>

@@ -85,7 +85,7 @@ The backend stores notification/device-token records, but outbound FCM delivery 
 
 ### Headless ride smoke test
 
-With MongoDB and the API running locally, provide access tokens for a passenger and an approved driver account using `PASSENGER_TOKEN` and `DRIVER_TOKEN`, then run `PASSENGER_TOKEN=... DRIVER_TOKEN=... venv/bin/python scripts/smoke_test_ride_flow.py` from `rishirides-backend/`. It checks pickup and destination geofence rejection, driver offer, accept/start/complete lifecycle, and both directions of authenticated WebSocket location updates. It creates a completed ride and earnings record and leaves the driver's location at its test destination; use disposable development accounts. Records are intentionally retained, not deleted. The script uses the API's native WebSocket handshake, not Socket.IO.
+With MongoDB and the API running locally, provide access tokens for a passenger and an approved driver account using `PASSENGER_TOKEN` and `DRIVER_TOKEN`, then run `PASSENGER_TOKEN=... DRIVER_TOKEN=... venv/bin/python scripts/smoke_test_ride_flow.py` from `rishirides-backend/`. Add `--cleanup` to remove the successful run's completed ride and notifications and restore the driver's original location; cleanup is restricted to `ENVIRONMENT=development`. Without it, the completed ride remains in MongoDB and contributes to aggregated earnings. Use disposable development accounts either way. The script uses the API's native WebSocket handshake, not Socket.IO.
 
 ## Get started
 

@@ -1,10 +1,19 @@
 import asyncio
+import argparse
 import json
 import os
+import sys
 from datetime import datetime
+from pathlib import Path
 
 import httpx
 import websockets
+from bson import ObjectId
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.config import ENVIRONMENT
+from app.database import close_database, db, rides, users
 
 
 BASE_URL = os.getenv("BASE_URL", "http://localhost:8000").rstrip("/")
@@ -55,11 +64,13 @@ async def close_socket(socket) -> None:
         await socket.close()
 
 
-async def run() -> None:
+async def run(cleanup: bool = False) -> None:
     passenger_token = os.getenv("PASSENGER_TOKEN")
     driver_token = os.getenv("DRIVER_TOKEN")
     require(bool(passenger_token), "Set PASSENGER_TOKEN to a passenger access token.")
     require(bool(driver_token), "Set DRIVER_TOKEN to an approved driver access token.")
+    require(not cleanup or ENVIRONMENT == "development",
+            "--cleanup is permitted only when ENVIRONMENT=development.")
 
     passenger_headers = {"Authorization": f"Bearer {passenger_token}"}
     driver_headers = {"Authorization": f"Bearer {driver_token}"}
@@ -69,6 +80,9 @@ async def run() -> None:
     ride_id = None
     ride_status = None
     restore_driver_offline = False
+    driver_id = None
+    original_driver_state = None
+    test_completed_successfully = False
 
     async with httpx.AsyncClient(base_url=f"{BASE_URL}/api/", timeout=20) as client:
         try:
@@ -112,6 +126,15 @@ async def run() -> None:
             driver = require_success(await client.get("drivers/me", headers=driver_headers))
             require(driver.get("profile_status") == "approved",
                     "The driver account must be approved before running this test.")
+            driver_id = driver.get("id")
+            require(bool(driver_id), f"Driver response has no ID: {driver}")
+            if cleanup:
+                original_driver_state = await users.find_one(
+                    {"_id": ObjectId(driver_id), "role": "driver"},
+                    {"current_location": 1, "location_updated_at": 1},
+                )
+                require(original_driver_state is not None,
+                        "Could not read the test driver's original location.")
             if driver.get("availability_status") != "online":
                 require_success(await client.patch(
                     "drivers/me/availability",
@@ -218,6 +241,7 @@ async def run() -> None:
             completion_event = await receive_event(passenger_socket, "ride:completed")
             require(completion_event.get("finalFare") == completed.get("finalFare"),
                     "Passenger completion event fare does not match the completed ride.")
+            test_completed_successfully = True
             print(f"[7] Completed | final fare ₹{completed['finalFare']:.2f} | "
                   "collect externally (Cash / UPI)")
         finally:
@@ -241,7 +265,53 @@ async def run() -> None:
                     )
                 except httpx.HTTPError as error:
                     print(f"Cleanup warning: could not restore driver availability: {error}")
+            if cleanup:
+                try:
+                    if original_driver_state is not None and driver_id:
+                        set_fields = {}
+                        unset_fields = {}
+                        for field in ("current_location", "location_updated_at"):
+                            if field in original_driver_state:
+                                set_fields[field] = original_driver_state[field]
+                            else:
+                                unset_fields[field] = ""
+                        restore = {}
+                        if set_fields:
+                            restore["$set"] = set_fields
+                        if unset_fields:
+                            restore["$unset"] = unset_fields
+                        if restore:
+                            await users.update_one(
+                                {"_id": ObjectId(driver_id), "role": "driver"},
+                                restore,
+                            )
+                    if test_completed_successfully and ride_id and driver_id:
+                        deleted = await rides.delete_one({
+                            "_id": ObjectId(ride_id),
+                            "driver_id": ObjectId(driver_id),
+                            "ride_status": "completed",
+                            "pickup_location": PICKUP["label"],
+                            "destination": DESTINATION["label"],
+                        })
+                        require(deleted.deleted_count == 1,
+                                f"Refusing cleanup: completed test ride {ride_id} was not uniquely matched.")
+                        await db.notifications.delete_many({
+                            "event_id": {"$regex": f"^{ride_id}:"},
+                        })
+                        print(f"[cleanup] Removed completed test ride {ride_id}, its notifications, "
+                              "and restored the driver's original location.")
+                    elif ride_id:
+                        print("[cleanup] Ride retained for debugging because the lifecycle did not pass.")
+                finally:
+                    await close_database()
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    parser = argparse.ArgumentParser(description="Exercise the shared Rishi Rides API ride lifecycle.")
+    parser.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="After a successful run, remove only its completed ride/notifications and restore driver location.",
+    )
+    arguments = parser.parse_args()
+    asyncio.run(run(cleanup=arguments.cleanup))
