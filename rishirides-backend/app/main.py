@@ -138,15 +138,16 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
             active_ride = await rides.find_one({
                 "_id": ObjectId(ride_id),
                 "ride_status": {"$in": ["searching", "requested", "accepted", "driver_arriving", "driver_arrived", "in_progress"]},
-                "driver_id": ride.get("driver_id"),
                 "passenger_id": ride.get("passenger_id"),
             })
-            if not active_ride:
+            is_active_driver = user.get("role") == "driver" and user["_id"] == active_ride.get("driver_id") if active_ride else False
+            is_active_passenger = user.get("role") == "passenger" and user["_id"] == active_ride.get("passenger_id") if active_ride else False
+            if not active_ride or not (is_active_driver or is_active_passenger):
                 await websocket.close(code=1008)
                 return
             event_type = event.get("type")
             if event_type == "ride:location:subscribe":
-                other_user_id = ride.get("driver_id") if is_passenger else None
+                other_user_id = active_ride.get("driver_id") if is_passenger else None
                 other_user = await users.find_one({"_id": other_user_id}) if other_user_id else None
                 updated_at = (
                     other_user.get("location_updated_at")
@@ -186,6 +187,9 @@ async def ride_updates(websocket: WebSocket, ride_id: str):
                 continue
             expected_event = "driver:location:update" if is_driver else "passenger:location:update"
             if event_type != expected_event:
+                await websocket.close(code=1008)
+                return
+            if active_ride.get("ride_status") not in {"accepted", "driver_arriving", "driver_arrived", "in_progress"}:
                 await websocket.close(code=1008)
                 return
             try:

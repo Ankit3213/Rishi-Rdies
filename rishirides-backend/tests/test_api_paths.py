@@ -14,6 +14,7 @@ class ApiPathTests(unittest.TestCase):
         self.assertIn("/api/auth/forgot-password", self.paths)
         self.assertIn("/api/auth/reset-password", self.paths)
         self.assertIn("/api/auth/refresh-token", self.paths)
+        self.assertIn("/api/auth/passenger/login", self.paths)
         self.assertIn("/api/passengers/me", self.paths)
         self.assertIn("/api/drivers/me/earnings", self.paths)
         self.assertIn("/api/rides/{ride_id}/location", self.paths)

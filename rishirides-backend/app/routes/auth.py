@@ -327,6 +327,23 @@ async def driver_login(data: DriverLoginRequest):
     return await issue_auth_tokens(user)
 
 
+@router.post("/passenger/login")
+async def passenger_login(data: DriverLoginRequest):
+    phone = data.phone.strip()
+    user = await users.find_one({
+        "role": "passenger",
+        "$or": [{"phone": phone}, {"mobile": phone}],
+    })
+    if (
+        not user
+        or not user.get("passwordHash")
+        or not password_hash.verify(data.password, user["passwordHash"])
+        or not user.get("isActive", True)
+    ):
+        raise HTTPException(401, "Invalid passenger login details.")
+
+    return await issue_auth_tokens(user)
+
 @router.post("/driver/signup/otp")
 async def request_driver_signup_otp(data: DriverSignupOtpRequest):
     if ENVIRONMENT != "development" or OTP_PROVIDER != "simulator":

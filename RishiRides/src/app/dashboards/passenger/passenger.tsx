@@ -63,6 +63,14 @@ function coordinatesFrom(value: unknown): RideCoordinates | null {
     : null;
 }
 
+function formatInr(amount: number): string {
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 2,
+  }).format(amount);
+}
+
 async function locationNameForCoordinates(coords: Location.LocationObjectCoords) {
   const [address] = await Location.reverseGeocodeAsync(coords);
   return address
@@ -284,6 +292,14 @@ export default function PassengerDashboard() {
           if (event.type === 'ride:cancelled') {
             setActiveRide((current) => current ? { ...current, ride_status: 'cancelled' } : current);
           }
+          if (event.type === 'ride:completed' && typeof event.finalFare === 'number') {
+            setActiveRide((current) => current ? {
+              ...current,
+              ride_status: 'completed',
+              finalFare: event.finalFare as number,
+              paymentStatus: 'collect_externally',
+            } : current);
+          }
           if (event.type === 'ride:no_driver_found') {
             setActiveRide((current) => current ? { ...current, ride_status: 'no_driver_found' } : current);
           }
@@ -451,6 +467,10 @@ export default function PassengerDashboard() {
     }
     if (!pickupCoordinates) {
       setBookingMessage('Set your pickup with “Use my current location” so nearby drivers can find your request.');
+      return;
+    }
+    if (!destinationCoordinates) {
+      setBookingMessage('Select a destination from place search so the service area can be verified.');
       return;
     }
     setBookingSubmitting(true);
@@ -822,6 +842,28 @@ export default function PassengerDashboard() {
                 <Text style={styles.rideRouteText}>
                   {activeRide.pickup_location} → {activeRide.destination}
                 </Text>
+                {typeof activeRide.estimatedFare === 'number'
+                  || typeof activeRide.estimated_fare === 'number'
+                  || typeof activeRide.fare_estimate === 'number' ? (
+                    <Text style={styles.locationNotice}>
+                      Estimated fare: {formatInr(
+                        activeRide.estimatedFare
+                          ?? activeRide.estimated_fare
+                          ?? activeRide.fare_estimate
+                          ?? 0,
+                      )}
+                      {typeof (activeRide.distanceKm ?? activeRide.distance_km) === 'number'
+                        ? ` · ${((activeRide.distanceKm ?? activeRide.distance_km) as number).toFixed(1)} km`
+                        : ''}
+                    </Text>
+                  ) : null}
+                {activeRide.ride_status === 'completed' && (
+                  <Text style={styles.rideRouteText}>
+                    {typeof (activeRide.finalFare ?? activeRide.final_fare) === 'number'
+                      ? `Pay ${formatInr((activeRide.finalFare ?? activeRide.final_fare) as number)} directly to driver (Cash / UPI).`
+                      : 'Payment is collected directly by the driver (Cash / UPI).'}
+                  </Text>
+                )}
                 <RideMap
                   pickup={activeRide.pickup_coordinates
                     ? { ...activeRide.pickup_coordinates, label: `Pickup: ${activeRide.pickup_location}` }
